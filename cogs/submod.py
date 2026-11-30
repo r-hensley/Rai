@@ -11,6 +11,7 @@ from discord import app_commands, Interaction
 from discord.ext import commands
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils import ciri
 from .utils import views as view_utils
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -473,6 +474,8 @@ class Submod(commands.Cog):
     @hf.is_submod()
     async def prefix_cmd_ban(self, ctx: Union[commands.Context, discord.Interaction], *,
                              args_in: str):
+        if await ciri.redirect(ctx, "ban", args_in):
+            return
         args = hf.args_discriminator(args_in)
         
         user_ids = args.user_ids
@@ -765,6 +768,8 @@ class Submod(commands.Cog):
         bans immediately (no confirmation), and deletes 1 day of messages.
 
         Usage: `;banh <user or ID>`"""
+        if await ciri.redirect(ctx, "ban", f"{args_in} -d 1 {hf.HACKED_ACCOUNT_BAN_REASON}"):
+            return
         args = hf.args_discriminator(args_in)
         user_ids = args.user_ids
 
@@ -930,6 +935,8 @@ class Submod(commands.Cog):
     @hf.is_trial_helper()
     async def warn(self, ctx, *, args):
         """Log a mod incident"""
+        if await ciri.redirect(ctx, "warn", args):
+            return
         # If log came from context command, first two characters of args will be "⁣⁣". Remove those and set ephemeral
         # variable:
         if ephemeral := args.startswith('⁣⁣'):

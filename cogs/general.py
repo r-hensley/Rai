@@ -19,6 +19,7 @@ from cogs.utils.helper_functions import format_interval
 
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils import ciri
 from .utils.blacklist import (
     BANS_CHANNEL_ID, BLACKLIST_CHANNEL_ID, VOTE_CUSTOM_ID, VOTES_REQUIRED,
     entry_user_id, set_vote_status, vote_view,
@@ -1461,6 +1462,8 @@ class General(commands.Cog):
     async def voicemute(self, ctx, *, args):
         """Mutes a user.  Syntax: `;voicemute [time] <member> [reason]`.
         Example: `;voicemute 1d2h 12345678901234567`"""
+        if await ciri.redirect(ctx, "vm", args):
+            return
         # This tag will signify to Rai that it should treat the command as a voice mute
         invisible_character = "⠀"
         args = f"{invisible_character}voice_mute_tag{invisible_character}" + args

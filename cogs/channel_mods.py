@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils import ciri
 from .utils.helper_functions import format_interval
 from .utils import views as view_utils
 
@@ -382,6 +383,8 @@ class ChannelMods(commands.Cog):
     async def log(self, ctx: commands.Context, *, args="None"):
         """Same as `;warn` but it adds `-s` into the reason which makes it just silently log the warning
         without sending a notification to the user."""
+        if await ciri.redirect(ctx, "log", args if args != "None" else ""):
+            return
         warn = self.bot.get_command('warn')
         if args:
             args += ' -s'
@@ -1613,6 +1616,8 @@ class ChannelMods(commands.Cog):
     @commands.max_concurrency(1, commands.BucketType.member)
     async def mute(self, ctx: commands.Context, *, args):
         """Mutes a user.  Syntax: `;mute <time> <member> [reason]`.  Example: `;mute 1d2h Abelian`."""
+        if await ciri.redirect(ctx, "mute", args):
+            return
         # Pull all args out of args variable using hf function
         args = hf.args_discriminator(args=args)
         time_string = args.time_string
@@ -1662,8 +1667,6 @@ class ChannelMods(commands.Cog):
         silent = False
         if reason:
             if '-s' in reason or '-n' in reason:
-                if ctx.guild.id == JP_SERV:
-                    await utils.safe_send(ctx, "Maybe you meant to use Ciri?")
                 # use regex to remove -s when in own word boundary
                 reason = re.sub(r'(?:^|\s)(-[sn])(?:\s|$)', ' ', reason)
                 reason = re.sub(r' +', ' ', reason).strip()

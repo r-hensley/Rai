@@ -23,6 +23,7 @@ from socket import gaierror
 
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils import ciri
 from .utils.hardcore import SP_HARDCORE_ROLE_IDS, SP_NIGHTMARE_HARDCORE_ROLE_ID
 from .utils.hardcore_attribution import session_corpus
 from .utils.hardcore_audit import (
@@ -1459,75 +1460,35 @@ class Message(commands.Cog):
                 # noinspection PyTypeChecker
                 await msg.ctx.invoke(modlog, id_in=str(user.id))
 
-    @on_message_function(allow_bots=True)
+    @on_message_function()
     async def log_ciri_warnings(self, msg: hf.RaiMessage):
-        if msg.guild.id != JP_SERVER_ID:
+        if msg.guild.id != JP_SERVER_ID or not msg.content.startswith(","):
             return
 
-        if not msg.content.startswith(","):
-            return  # only look at ciri commands
-
-        try:
-            # minus first character for potential command prefix
-            first_word = msg.content.split()[0][1:]
-            args_list = msg.content.split()[1:]
-            args_str = ' '.join(args_list)
-        except IndexError:
+        parts = msg.content.split(maxsplit=1)
+        if len(parts) != 2 or parts[0] not in {",warn", ",log"}:
             return
 
-        if first_word not in ['warn', 'log', 'ban']:
+        args_str, silent_flags = ciri.SILENT_WARNING_FLAG.subn("", parts[1])
+        args = hf.args_discriminator(args_str.strip())
+        if not args.user_ids:
             return
 
-        args = hf.args_discriminator(args_str)
-
-        if first_word in ['warn', 'log']:
-            if first_word == 'warn':
-                incident_type = "Warning"
-                silent = False
-            else:
-                incident_type = "Log"
-                silent = True
-
-        elif first_word == 'ban':
-            ciri_id = 299335689558949888
-
-            def ciri_check(_m: discord.Message) -> bool:
-                if _m.embeds:
-                    e = _m.embeds[0]
-                    if not e.description:
-                        return False  # or else error in next line
-                    if 'Banned' in e.description or "Cancelled" in e.description:
-                        return _m.author.id == ciri_id and _m.channel == msg.channel and not e.title
-
-            # Wait for final confirmation message after user has made a choice
-            try:
-                m2 = await self.bot.wait_for("message", timeout=30.0, check=ciri_check)
-            except asyncio.TimeoutError:
-                return
-            else:
-                if 'Banned' not in m2.embeds[0].description:
-                    return  # user canceled ban
-
-                incident_type = 'Ban'
-                silent = False
-
-        else:
-            return
-
+        silent = parts[0] == ",log" or bool(silent_flags)
         await msg.get_ctx()
-        for user_id in args.user_ids:
-            user = msg.guild.get_member(int(user_id))
+        for user_id in dict.fromkeys(args.user_ids):
+            user = msg.guild.get_member(user_id)
             if not user:
                 try:
-                    user = await self.bot.fetch_user(int(user_id))
+                    user = await self.bot.fetch_user(user_id)
                 except discord.NotFound:
                     continue
-            modlog_entry = hf.ModlogEntry(event=incident_type,
+            modlog_entry = hf.ModlogEntry(event="Log" if silent else "Warning",
                                           user=user,
                                           guild=msg.guild,
                                           ctx=msg.ctx,
                                           silent=silent,
-                                          reason=args.reason
+                                          reason=args.reason.strip()
                                           )
             modlog_entry.add_to_modlog()
 

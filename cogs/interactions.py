@@ -13,6 +13,7 @@ from discord import app_commands, ui
 
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils import ciri
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BANS_CHANNEL_ID = 329576845949534208
@@ -140,6 +141,14 @@ class Interactions(commands.Cog):
              [SP_GUILD, RY_GUILD]),
         ]
 
+    def register_context_menus(self) -> None:
+        for command, guilds in self.manual_context_menu_specs:
+            for guild in guilds:
+                self.bot.tree.add_command(command, guild=guild, override=True)
+
+    async def cog_load(self) -> None:
+        self.register_context_menus()
+
     async def cog_unload(self) -> None:
         for command, guilds in self.manual_context_menu_specs:
             for guild in guilds:
@@ -165,9 +174,7 @@ class Interactions(commands.Cog):
         # Sync interactions here in this file
         bot_guilds = [g.id for g in self.bot.guilds]
         self.bot.tree.copy_global_to(guild=RY_GUILD)
-        for command, guilds in self.manual_context_menu_specs:
-            for guild in guilds:
-                self.bot.tree.add_command(command, guild=guild, override=True)
+        self.register_context_menus()
         for guild_id in [FEDE_TESTER_SERVER_ID, RY_SERVER_ID, SP_SERVER_ID, JP_SERVER_ID, CH_SERVER_ID]:
             if guild_id in bot_guilds:
                 guild_object = discord.Object(id=guild_id)
@@ -846,6 +853,8 @@ class Interactions(commands.Cog):
     @staticmethod
     async def context_message_mute(interaction: discord.Interaction, message: discord.Message):
         ctx = await commands.Context.from_interaction(interaction)
+        if await ciri.redirect(ctx, "mute", f"{message.author.id} 1h"):
+            return
         mute = ctx.bot.get_command("mute")
         # ctx.message = ctx.channel.last_message
 
@@ -882,6 +891,8 @@ class Interactions(commands.Cog):
     async def context_member_mute(interaction: discord.Interaction, member: discord.Member):
         ctx = await commands.Context.from_interaction(interaction)
         ctx.author = interaction.user
+        if await ciri.redirect(ctx, "mute", f"{member.id} 1h"):
+            return
         mute = ctx.bot.get_command("mute")
 
         try:
@@ -953,6 +964,9 @@ class Interactions(commands.Cog):
                                  member_or_message: Union[discord.Message, discord.User]):
         ctx = await commands.Context.from_interaction(interaction)
         ctx.author = interaction.user
+        target = getattr(member_or_message, "author", member_or_message)
+        if await ciri.redirect(ctx, "ban", str(target.id)):
+            return
         ban = ctx.bot.get_command("ban")
         default_reason = "Banned with command shortcut"
         reason = default_reason

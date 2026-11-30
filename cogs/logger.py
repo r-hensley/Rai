@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from Levenshtein import distance as LDist
 import re
 from .utils import helper_functions as hf
+from .utils import ciri
 from .utils.hardcore_audit import DELETE_LOG_EXCLUDED_CHANNEL_IDS
 from .utils import views as view_utils
 from .utils.blacklist import BANS_CHANNEL_ID, vote_view
@@ -1625,6 +1626,31 @@ class Logger(commands.Cog):
         return emb
 
     @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
+        if entry.guild.id != JP_SERV_ID or entry.user_id != ciri.CIRI_ID or entry.target is None:
+            return
+
+        length = None
+        if entry.action == discord.AuditLogAction.kick:
+            event = "Kick"
+        elif entry.action == discord.AuditLogAction.member_update:
+            before_timeout = getattr(entry.before, "timed_out_until", None)
+            timeout = getattr(entry.after, "timed_out_until", None)
+            if timeout and timeout != before_timeout and timeout > entry.created_at:
+                if entry.reason and entry.reason.strip() == "CIRI_SELFMUTE":
+                    return
+                event = "Timeout"
+                length = hf.format_interval(round((timeout - entry.created_at).total_seconds()), show_seconds=True)
+            elif getattr(entry.after, "mute", False) and not getattr(entry.before, "mute", False):
+                event = "Voice Mute"
+            else:
+                return
+        else:
+            return
+
+        ciri.record_audit_action(entry, event, entry.reason, length)
+
+    @commands.Cog.listener()
     async def on_member_remove(self, member):
         # ### This is used for 1) allowing submods to ban users who have joined less than an hour ago but
         # ### have already left the server, and 2) for the make_ban_embed command if it didn't get a member
@@ -1877,7 +1903,7 @@ class Logger(commands.Cog):
             if not (not before.is_timed_out() and after.is_timed_out()):
                 return  # event is not a timeout event
 
-            if before.guild.id == 189571157446492161:  # EJLX server
+            if before.guild.id == JP_SERV_ID:  # Ciri timeouts are recorded from audit log events.
                 return
 
             guild = before.guild
@@ -2222,8 +2248,10 @@ class Logger(commands.Cog):
         # if you used the Rai command,
         # then this should've already been run in that command with more info
         if not already_added:
-            hf.add_to_modlog(None, [member, guild], 'Ban', reason,
-                             False, None)
+            if guild.id == JP_SERV_ID and getattr(ban_entry, "user_id", None) == ciri.CIRI_ID:
+                ciri.record_audit_action(ban_entry, "Ban", reason)
+            else:
+                hf.add_to_modlog(None, [member, guild], 'Ban', reason, False, None)
 
         ban_emb = emb  # saving for later
 
@@ -2323,14 +2351,16 @@ class Logger(commands.Cog):
                 member = id_to_member_dict[member.id]
 
         guild_id: str = str(guild.id)
-        if guild_id in self.bot.db['bans']:
-            guild_config: dict = self.bot.db['bans'][guild_id]
+        guild_config = self.bot.db['bans'].get(guild_id)
+        if guild_config is not None or guild.id == JP_SERV_ID:
             try:
                 ban_emb, crosspost_emb = await self.make_ban_embed(guild, member)
             except discord.Forbidden:
-                await self.module_disable_notification(guild, guild_config, 'bans')
+                if guild_config is not None:
+                    await self.module_disable_notification(guild, guild_config, 'bans')
                 return
-            if guild_config['enable']:
+            guild_config = guild_config or {}
+            if guild_config.get('enable'):
                 channel = self.bot.get_channel(guild_config["channel"])
                 if edit_state is not None and edit_state.modlog_entry is not None:
                     async with edit_state.lock:
@@ -2486,7 +2516,8 @@ class Logger(commands.Cog):
             reason = "(no reason given)"
 
         if emb:
-            hf.add_to_modlog(None, [member, member.guild], 'Kick', reason, False, None)
+            if member.guild.id != JP_SERV_ID or kick_entry.user_id != ciri.CIRI_ID:
+                hf.add_to_modlog(None, [member, member.guild], 'Kick', reason, False, None)
             emb = discord.Embed(
                 description=f'❌ **{str(member)}** was `kicked` ({member.id})\n\n'
                             f'*by* {kick_entry.user.mention}\n**Reason**: {reason}',
