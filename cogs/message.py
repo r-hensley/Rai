@@ -1420,9 +1420,11 @@ class Message(commands.Cog):
         if msg.id == msg.channel.id:
             content = content.split("**__Recent reports:__**")[0]
 
-        # if it's NOT the first message, then ignore the >>> <@ID>: portion of the message
-        else:
+        elif content.startswith(">>> "):
+            # Strip the reporter's mention from the relayed message header.
             content = re.sub(r">>> <@!?\d{17,22}>: ", "", content)
+        else:
+            return
 
         modlog: commands.Command = self.bot.get_command("modlog")
         await msg.get_ctx()
