@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 SP_SERVER_ID = 243838819743432704
 JP_SERVER_ID = 189571157446492161
+CH_SERVER_ID = 266695661670367232
+CH_STAFF_ROLE_ID = 266710503785496576
+CH_STAFF_PING_CHANNEL_ID = 266696869453889538
 SUMMARY_CHANNELS: dict[int, int] = {
     296013414755598346: 1490594218798743572,
     913886469809115206: 1497026725358473376,
@@ -39,6 +42,10 @@ STAFF_PING_HISTORY_LIMIT = 50
 STAFF_PING_MESSAGE_CHAR_LIMIT = 750
 STAFF_PING_UNCLEAR = "The reason for this staff ping is unclear; it may have been accidental, or context may be missing."
 STAFF_PING_SUMMARY_CHANNEL_ID = 913886469809115206
+STAFF_PING_SUMMARY_CHANNELS = {
+    SP_SERVER_ID: STAFF_PING_SUMMARY_CHANNEL_ID,
+    CH_SERVER_ID: CH_STAFF_PING_CHANNEL_ID,
+}
 STAFF_PING_AI_FOOTER = "-# This staff-ping summary was made by AI. It could be wrong."
 MAX_GRAMMAR_EXPLANATION_LENGTH = 200
 CHANNEL_SUMMARY_DEVELOPER_PROMPT = (
@@ -214,6 +221,12 @@ class AI(commands.Cog):
         self.previous_response_id = None
         self.bot = bot
         self.channel_summary_loop.start()
+
+    async def cog_load(self):
+        config = self.bot.db.setdefault("staff_ping", {}).setdefault(str(CH_SERVER_ID), {})
+        config.setdefault("role", CH_STAFF_ROLE_ID)
+        config.setdefault("channel", CH_STAFF_PING_CHANNEL_ID)
+        config.setdefault("users", [])
 
     def cog_unload(self):
         self.channel_summary_loop.cancel()
@@ -850,11 +863,9 @@ class AI(commands.Cog):
         else:
             self.bot.synced_reactions = [(notif, msg)]
 
-        if notif.channel.id != STAFF_PING_SUMMARY_CHANNEL_ID:
+        if notif.channel.id != STAFF_PING_SUMMARY_CHANNELS.get(msg.guild.id):
             return
         if not self.ai_features_enabled() or not self.bot.openai:
-            return
-        if msg.guild.id != SP_SERVER_ID:
             return
         replied_message = None
         if msg.reference:

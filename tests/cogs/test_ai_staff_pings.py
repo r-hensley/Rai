@@ -6,7 +6,8 @@ import pytest
 
 from cogs.utils import helper_functions as _helper_functions  # noqa: F401
 from cogs.ai import AI, SP_SERVER_ID, STAFF_PING_SUMMARY_CHANNEL_ID, STAFF_PING_UNCLEAR
-from tests.discord_fakes import make_bot, make_channel, make_guild, make_member, make_message
+from cogs.interactions import Interactions
+from tests.discord_fakes import make_bot, make_channel, make_context, make_guild, make_member, make_message, make_role
 
 ROLE_ID = 123456789012345678
 USER_ID = 234567890123456789
@@ -40,6 +41,45 @@ def setup_ping(content=None, history=()):
     cog.bot = bot
     cog.chat_completion_text = AsyncMock(return_value="This may have been an accidental staff ping.")
     return cog, msg, notif
+
+
+@pytest.mark.asyncio
+async def test_chinese_staff_ping_posts_and_summarizes_in_mod_channel(monkeypatch):
+    guild = make_guild(guild_id=266695661670367232)
+    role = make_role(role_id=266710503785496576, guild=guild)
+    mod_channel = make_channel(channel_id=266696869453889538, guild=guild)
+    channel = make_channel(guild=guild)
+    author = make_member(guild=guild)
+    msg = make_message(channel=channel, author=author, content=f"{role.mention} please help")
+    channel.last_message = msg
+    bot = make_bot(openai=object(), db={"staff_ping": {}, "submod_channel": {}},
+                   get_context=AsyncMock(return_value=make_context(message=msg)))
+    notif = make_message(channel=mod_channel, author=bot.user, message_id=444444444444444445, edit=AsyncMock())
+    mod_channel.send = AsyncMock(return_value=notif)
+
+    monkeypatch.setattr(_helper_functions.here, "bot", bot)
+    interactions = Interactions.__new__(Interactions)
+    interactions.bot = bot
+    bot.get_cog = Mock(return_value=interactions)
+
+    cog = AI.__new__(AI)
+    cog.bot = bot
+    cog.chat_completion_text = AsyncMock(return_value="The user is asking staff for help.")
+    cog.sp_serv_other_language_detection = AsyncMock()
+    cog.chatgpt_new_user_moderation = AsyncMock()
+    cog.check_ryry_messages = AsyncMock()
+
+    await cog.cog_load()
+    await cog.on_message(msg)
+
+    mod_channel.send.assert_awaited_once()
+    alert = mod_channel.send.await_args.kwargs["embeds"][0]
+    assert alert.title == "Staff Ping"
+    assert msg.jump_url in alert.description
+    assert "please help" in alert.description
+    assert bot.synced_reactions[0][0] == notif
+    notif.edit.assert_awaited_once()
+    assert "The user is asking staff for help." in notif.edit.await_args.kwargs["content"]
 
 
 @pytest.mark.asyncio
