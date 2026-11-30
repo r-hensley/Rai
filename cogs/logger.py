@@ -1528,7 +1528,7 @@ class Logger(commands.Cog):
                         heading = f"### Cross-server ban alert\n{' '.join(recipients)}"
                         footer = (
                             f"-# [Subscribe or unsubscribe from these pings]({config_url}) ・ "
-                            f"[Enable or disable the `@here` ping]({config_url})"
+                            f"[Enable or disable here pings]({config_url})"
                             if config_url else ""
                         )
                         details = description.rstrip()
