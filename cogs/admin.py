@@ -116,30 +116,17 @@ class Admin(commands.Cog):
             return
 
     @staticmethod
-    async def get_role(ctx, text):
-        # a mention like <@&380195245071138816>
-        role_id = re.findall(r'^<@&(\d{17,22})>$', text)
+    async def get_role(ctx, text, *, report_missing=True):
+        role_id = re.fullmatch(r'<@&(\d{17,22})>|(\d{17,22})', text)
         if role_id:
-            role_id = int(role_id[0])
+            role = ctx.guild.get_role(int(role_id[1] or role_id[2]))
+            error = f"I couldn't find the role of {text}. Please start over."
         else:
-            # only the ID like 380195245071138816
-            role_id = re.findall(r'^\d{17,22}$', text)
-            if role_id:
-                role_id = int(role_id[0])
-            else:  # gives the name of the role in text
-                role: Optional[discord.Role] = discord.utils.find(
-                    lambda r: r.name == text, ctx.guild.roles)
-                if not role:
-                    await utils.safe_send(ctx, f"I couldn't find the role {text} you were looking for. Please start over.")
-                    return
-                else:
-                    return role
-        if role_id:
-            role = ctx.guild.get_role(role_id)
-            if not role:
-                await utils.safe_send(ctx, f"I couldn't find the role of {text}. Please start over.")
-                return
-            return role
+            role = discord.utils.find(lambda r: r.name == text, ctx.guild.roles)
+            error = f"I couldn't find the role {text} you were looking for. Please start over."
+        if role is None and report_missing:
+            await utils.safe_send(ctx, error)
+        return role
 
     # returns 1) reaction_msg 2) emoji 3) role
     async def reaction_roles_guide(self, ctx):
@@ -1691,11 +1678,7 @@ class Admin(commands.Cog):
             await utils.safe_send(ctx, "Type the name of the role you wish to make self assignable.")
             return
         config = self.bot.db['SAR'].setdefault(str(ctx.guild.id), {'0': []})
-        if re.search(r"\d{17,22}", role_name):
-            role = ctx.guild.get_role(int(role_name))
-        else:
-            role: Optional[discord.Role] = discord.utils.find(
-                lambda r: r.name == role_name, ctx.guild.roles)
+        role = await self.get_role(ctx, role_name, report_missing=False)
         if not role:
             await utils.safe_send(ctx, "The role with that name was not found")
             return None
@@ -1713,21 +1696,30 @@ class Admin(commands.Cog):
 
     @commands.command()
     async def rsar(self, ctx, *, role_name):
-        """Removes a self-assignable role"""
+        """Removes a self-assignable role by name, ID or mention.
+
+        Put the group number first to remove the role from a specific group.
+        """
         config = self.bot.db['SAR'].setdefault(str(ctx.guild.id), {'0': []})
-        if re.search(r"\d{17,22}", role_name):
-            role = ctx.guild.get_role(int(role_name))
-        else:
-            role: Optional[discord.Role] = discord.utils.find(
-                lambda r: r.name == role_name, ctx.guild.roles)
+        role = await self.get_role(ctx, role_name, report_missing=False)
+        group = None
+        if role is None:
+            parts = role_name.split(maxsplit=1)
+            if len(parts) == 2 and re.fullmatch(r'\d{1,2}', parts[0]):
+                group, role_name = parts
+                role = await self.get_role(ctx, role_name, report_missing=False)
         if not role:
             await utils.safe_send(ctx, "Role not found")
             return
-        for group in config:
-            if role.id in config[group]:
-                config[group].remove(role.id)
-                await utils.safe_send(ctx, embed=utils.red_embed(f"**{str(ctx.author)}** Role "
-                                                                 f"**{role.name}** has been removed from the list."))
+        groups = config.values() if group is None else (config.get(group, []),)
+        matching_groups = [roles for roles in groups if role.id in roles]
+        for roles in matching_groups:
+            roles.remove(role.id)
+        if matching_groups:
+            await utils.safe_send(ctx, embed=utils.red_embed(f"**{str(ctx.author)}** Role "
+                                                             f"**{role.name}** has been removed from the list."))
+        elif group is not None:
+            await utils.safe_send(ctx, f"Role not found in group {group}")
 
     @commands.command()
     @commands.check(lambda x: x.guild.id == 243838819743432704 or x.author.id == 202995638860906496)
