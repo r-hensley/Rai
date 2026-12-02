@@ -44,16 +44,19 @@ def setup_ping(content=None, history=()):
 
 
 @pytest.mark.asyncio
-async def test_chinese_staff_ping_posts_and_summarizes_in_mod_channel(monkeypatch):
+@pytest.mark.parametrize("saved_channel_id", [None, 796987201916239892])
+async def test_chinese_staff_ping_posts_and_summarizes_in_mod_channel(monkeypatch, saved_channel_id):
     guild = make_guild(guild_id=266695661670367232)
     role = make_role(role_id=266710503785496576, guild=guild)
-    mod_channel = make_channel(channel_id=266696869453889538, guild=guild)
+    mod_channel = make_channel(channel_id=saved_channel_id or 266696869453889538, guild=guild)
     channel = make_channel(guild=guild)
     author = make_member(guild=guild)
     msg = make_message(channel=channel, author=author, content=f"{role.mention} please help")
     channel.last_message = msg
     bot = make_bot(openai=object(), db={"staff_ping": {}, "submod_channel": {}},
                    get_context=AsyncMock(return_value=make_context(message=msg)))
+    if saved_channel_id is not None:
+        bot.db["staff_ping"][str(guild.id)] = {"channel": saved_channel_id}
     notif = make_message(channel=mod_channel, author=bot.user, message_id=444444444444444445, edit=AsyncMock())
     mod_channel.send = AsyncMock(return_value=notif)
 

@@ -42,10 +42,6 @@ STAFF_PING_HISTORY_LIMIT = 50
 STAFF_PING_MESSAGE_CHAR_LIMIT = 750
 STAFF_PING_UNCLEAR = "The reason for this staff ping is unclear; it may have been accidental, or context may be missing."
 STAFF_PING_SUMMARY_CHANNEL_ID = 913886469809115206
-STAFF_PING_SUMMARY_CHANNELS = {
-    SP_SERVER_ID: STAFF_PING_SUMMARY_CHANNEL_ID,
-    CH_SERVER_ID: CH_STAFF_PING_CHANNEL_ID,
-}
 STAFF_PING_AI_FOOTER = "-# This staff-ping summary was made by AI. It could be wrong."
 MAX_GRAMMAR_EXPLANATION_LENGTH = 200
 CHANNEL_SUMMARY_DEVELOPER_PROMPT = (
@@ -863,7 +859,13 @@ class AI(commands.Cog):
         else:
             self.bot.synced_reactions = [(notif, msg)]
 
-        if notif.channel.id != STAFF_PING_SUMMARY_CHANNELS.get(msg.guild.id):
+        if msg.guild.id == CH_SERVER_ID:
+            summary_channel_id = config.get("channel")
+        elif msg.guild.id == SP_SERVER_ID:
+            summary_channel_id = STAFF_PING_SUMMARY_CHANNEL_ID
+        else:
+            return
+        if notif.channel.id != summary_channel_id:
             return
         if not self.ai_features_enabled() or not self.bot.openai:
             return
