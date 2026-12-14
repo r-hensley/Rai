@@ -22,8 +22,6 @@ JP_SERVER_ID = 189571157446492161
 CH_SERV_ID = 266695661670367232
 SP_TRIAL_ROLE_ID = 591745589054668817
 SP_SERVER_STAFF_ROLE_ID = 258819531193974784
-BANH_BURST_WINDOW = timedelta(minutes=1)
-BANH_ACTIVITY_WINDOW = timedelta(hours=24)
 
 
 class Submod(commands.Cog):
@@ -781,40 +779,6 @@ class Submod(commands.Cog):
 
         await self._ban_hacked_accounts(ctx, args.user_ids)
 
-    def _spanish_banh_denial(self, ctx: commands.Context, target: discord.Member | discord.User) -> str | None:
-        now = discord.utils.utcnow()
-        joined_at = getattr(target, 'joined_at', None)
-        if joined_at and timedelta(0) <= now - joined_at <= timedelta(days=7):
-            return None
-
-        queue = getattr(self.bot, 'message_queue', None)
-        guild_stats = self.bot.stats.get(str(ctx.guild.id), {})
-        message_stats = guild_stats.get('messages')
-        if queue is None or not guild_stats.get('enable') or not isinstance(message_stats, dict):
-            return "I couldn't verify the user's recent messages and activity stats. Ask a moderator to review the ban."
-
-        earliest_id = discord.utils.time_snowflake(now - BANH_ACTIVITY_WINDOW)
-        latest_id = discord.utils.time_snowflake(now, high=True)
-        burst = {
-            message.id: message.created_at for message in queue.find(author_id=target.id, guild_id=ctx.guild.id)
-            if earliest_id <= message.id <= latest_id
-        }
-        if len(burst) < 2 or max(burst.values()) - min(burst.values()) > BANH_BURST_WINDOW:
-            return ("I couldn't verify a single one-minute burst in this user's past 24 hours. "
-                    "Ask a moderator to review the ban.")
-
-        # Match each UTC day against the retained stats so an evicted message cannot count as inactivity.
-        burst_counts = Counter(timestamp.strftime('%Y%m%d') for timestamp in burst.values())
-        user_id = str(target.id)
-        recorded_counts = Counter({
-            day: sum(authors.get(user_id, {}).get('channels', {}).values())
-            for day, authors in message_stats.items()
-        })
-        if recorded_counts != burst_counts:
-            return ("This user's cached burst doesn't account for their retained message stats. "
-                    "Ask a moderator to review the ban.")
-        return None
-
     async def _ban_hacked_accounts(self, ctx: commands.Context, user_ids: list[int]):
         send = partial(utils.safe_send, ctx, ephemeral=True) if ctx.interaction else partial(utils.safe_send, ctx)
         admin = hf.admin_check(ctx)
@@ -855,11 +819,6 @@ class Submod(commands.Cog):
                 failures.append(str(target))
                 continue
 
-            if not admin and spanish_staff:
-                denial = self._spanish_banh_denial(ctx, target)
-                if denial:
-                    await send(denial)
-                    continue
             if not admin and japanese_staff:
                 joined_at = getattr(target, 'joined_at', None)
                 if not joined_at or discord.utils.utcnow() - joined_at >= timedelta(days=30):
@@ -911,7 +870,8 @@ class Submod(commands.Cog):
         # Send summary
         if successes:
             names = ", ".join(f"{u} ({u.id})" for u in successes)
-            await send(f"✅ Banned as hacked: {names}")
+            await send(f"✅ {ctx.author.mention} banned {names} as hacked.",
+                       allowed_mentions=discord.AllowedMentions.none())
         if failures:
             await send(f"❌ Failed to ban: {', '.join(failures)}")
 
