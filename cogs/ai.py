@@ -438,23 +438,28 @@ class AI(commands.Cog):
             if not (is_divider_summary or content.startswith(SUMMARY_LEGACY_HEADER)):
                 continue
 
+            source_content = content
             if is_divider_summary:
-                lines = content.splitlines()
-                if len(lines) < 2:
-                    current_block = []
-                    continue
-                time_range_line = lines[1].strip()
+                lines = content.split("\n", 2)
+                time_range_line = lines[1].strip() if len(lines) > 1 else ""
+                has_linked_timestamps = time_range_line.startswith("[<t:") and ") to [<t:" in time_range_line
+                has_separate_links = (
+                    time_range_line.startswith("<t:")
+                    and "> to <t:" in time_range_line
+                    and " · [Start](" in time_range_line
+                    and " · [End](" in time_range_line
+                )
                 if not (
-                    time_range_line.startswith("[<t:")
+                    (has_linked_timestamps or has_separate_links)
                     and "](https://discord.com/channels/" in time_range_line
-                    and ") to [<t:" in time_range_line
                     and time_range_line.endswith(")")
                 ):
                     current_block = []
                     continue
+                source_content = time_range_line
 
-            if source_marker in content or (
-                "(https://discord.com/channels/" in content and channel_link_fragment in content
+            if source_marker in source_content or (
+                "(https://discord.com/channels/" in source_content and channel_link_fragment in source_content
             ):
                 return "\n".join(reversed(current_block))
             current_block = []
@@ -650,10 +655,9 @@ class AI(commands.Cog):
         lines = [
             SUMMARY_DIVIDER,
             (
-                f"[{discord.utils.format_dt(start_time, 'f')}]"
-                f"({fake_jump_url_for_time(source_channel, start_time)}) to "
-                f"[{discord.utils.format_dt(end_time, 'f')}]"
-                f"({fake_jump_url_for_time(source_channel, end_time)})"
+                f"{discord.utils.format_dt(start_time, 'f')} to {discord.utils.format_dt(end_time, 'f')}"
+                f" · [Start]({fake_jump_url_for_time(source_channel, start_time)})"
+                f" · [End]({fake_jump_url_for_time(source_channel, end_time)})"
             ),
             "",
         ]
