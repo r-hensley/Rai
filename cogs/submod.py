@@ -3,6 +3,7 @@ import re
 import os
 from collections import Counter
 from contextlib import nullcontext
+from functools import partial
 from typing import Optional, List, Union
 from datetime import timedelta, datetime, timezone
 
@@ -19,6 +20,10 @@ dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SP_SERV_ID = 243838819743432704
 JP_SERVER_ID = 189571157446492161
 CH_SERV_ID = 266695661670367232
+SP_TRIAL_ROLE_ID = 591745589054668817
+SP_SERVER_STAFF_ROLE_ID = 258819531193974784
+BANH_BURST_WINDOW = timedelta(minutes=1)
+BANH_ACTIVITY_WINDOW = timedelta(hours=24)
 
 
 class Submod(commands.Cog):
@@ -740,7 +745,6 @@ class Submod(commands.Cog):
                                   description="Ban a user as a hacked account (immediate, no confirmation).")
     @app_commands.describe(member="The user to ban", member_id="The ID of the user to ban")
     @app_commands.checks.bot_has_permissions(ban_members=True)
-    @app_commands.checks.has_permissions(ban_members=True)
     @app_commands.default_permissions()
     @app_commands.guilds(SP_SERV_ID)
     async def slash_cmd_banh(self,
@@ -748,21 +752,16 @@ class Submod(commands.Cog):
                              member: discord.Member = None,
                              member_id: str = None):
         """Slash command version of banh."""
+        if member is None and not re.fullmatch(r'[0-9]{17,20}', (member_id or '').strip()):
+            await interaction.response.send_message("Provide a server member or a valid user ID.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         ctx = await commands.Context.from_interaction(interaction)
-        if not hf.submod_check(ctx):
-            await interaction.response.send_message("You must be a submod to use this command.",
-                                                    ephemeral=True)
-            return
-        if not member and not member_id:
-            await interaction.response.send_message("You must provide a user to ban.", ephemeral=True)
-            return
-        args = member.mention if member else member_id
-        await interaction.response.send_message("Banning as hacked account...", ephemeral=True)
-        await self.prefix_cmd_banh(ctx, args_in=args)
+        user_id = member.id if member else int(member_id)
+        await self._ban_hacked_accounts(ctx, [user_id])
 
     @commands.command(name="banh")
     @commands.bot_has_permissions(ban_members=True)
-    @hf.is_submod()
     async def prefix_cmd_banh(self, ctx: commands.Context, *, args_in: str):
         """Bans a user as a hacked account. Sends them instructions to secure their account,
         bans immediately (no confirmation), and deletes 1 day of messages.
@@ -771,15 +770,62 @@ class Submod(commands.Cog):
         if await ciri.redirect(ctx, "ban", f"{args_in} -d 1 {hf.HACKED_ACCOUNT_BAN_REASON}"):
             return
         args = hf.args_discriminator(args_in)
-        user_ids = args.user_ids
-
-        if not user_ids:
+        if not args.user_ids:
             await utils.safe_send(ctx, "Please provide at least one user ID to ban.")
             return
 
         if args.reason:
             await utils.safe_send(ctx, "`;banh` uses a fixed hacked-account reason and doesn't "
                                        "accept extra text. Use `;ban` for a custom reason.")
+            return
+
+        await self._ban_hacked_accounts(ctx, args.user_ids)
+
+    def _spanish_banh_denial(self, ctx: commands.Context, target: discord.Member | discord.User) -> str | None:
+        now = discord.utils.utcnow()
+        joined_at = getattr(target, 'joined_at', None)
+        if joined_at and timedelta(0) <= now - joined_at <= timedelta(days=7):
+            return None
+
+        queue = getattr(self.bot, 'message_queue', None)
+        guild_stats = self.bot.stats.get(str(ctx.guild.id), {})
+        message_stats = guild_stats.get('messages')
+        if queue is None or not guild_stats.get('enable') or not isinstance(message_stats, dict):
+            return "I couldn't verify the user's recent messages and activity stats. Ask a moderator to review the ban."
+
+        earliest_id = discord.utils.time_snowflake(now - BANH_ACTIVITY_WINDOW)
+        latest_id = discord.utils.time_snowflake(now, high=True)
+        burst = {
+            message.id: message.created_at for message in queue.find(author_id=target.id, guild_id=ctx.guild.id)
+            if earliest_id <= message.id <= latest_id
+        }
+        if len(burst) < 2 or max(burst.values()) - min(burst.values()) > BANH_BURST_WINDOW:
+            return ("I couldn't verify a single one-minute burst in this user's past 24 hours. "
+                    "Ask a moderator to review the ban.")
+
+        # Match each UTC day against the retained stats so an evicted message cannot count as inactivity.
+        burst_counts = Counter(timestamp.strftime('%Y%m%d') for timestamp in burst.values())
+        user_id = str(target.id)
+        recorded_counts = Counter({
+            day: sum(authors.get(user_id, {}).get('channels', {}).values())
+            for day, authors in message_stats.items()
+        })
+        if recorded_counts != burst_counts:
+            return ("This user's cached burst doesn't account for their retained message stats. "
+                    "Ask a moderator to review the ban.")
+        return None
+
+    async def _ban_hacked_accounts(self, ctx: commands.Context, user_ids: list[int]):
+        send = partial(utils.safe_send, ctx, ephemeral=True) if ctx.interaction else partial(utils.safe_send, ctx)
+        admin = hf.admin_check(ctx)
+        spanish_staff = ctx.guild.id == SP_SERV_ID and any(
+            role.id in (SP_TRIAL_ROLE_ID, SP_SERVER_STAFF_ROLE_ID) for role in ctx.author.roles
+        )
+        japanese_staff = (ctx.guild.id == JP_SERVER_ID
+                          and ctx.guild.get_role(543721608506900480) in ctx.author.roles
+                          and hf.submod_check(ctx))
+        if not (admin or spanish_staff or japanese_staff):
+            await send("You don't have permission to use this command.")
             return
 
         hacked_reason = hf.HACKED_ACCOUNT_BAN_REASON
@@ -791,47 +837,33 @@ class Submod(commands.Cog):
 
         for user_id in user_ids:
             # Resolve the user
-            target = await utils.member_converter(ctx, user_id)
+            target = ctx.guild.get_member(user_id)
             if not target:
                 try:
-                    target = await self.bot.fetch_user(user_id)
-                except (discord.NotFound, ValueError):
-                    await utils.safe_send(ctx, f"Could not find user {user_id}.")
-                    failures.append(str(user_id))
-                    continue
+                    target = await ctx.guild.fetch_member(user_id)
+                except discord.NotFound:
+                    try:
+                        target = await self.bot.fetch_user(user_id)
+                    except (discord.NotFound, ValueError):
+                        await send(f"Could not find user {user_id}.")
+                        failures.append(str(user_id))
+                        continue
 
             # Permission check: can't ban someone with a higher role than Rai
-            if hasattr(target, "top_role"):
-                if target.top_role > ctx.guild.me.top_role:
-                    await utils.safe_send(ctx,
-                                          f"I can't ban {target} — their top role is higher than mine.")
-                    failures.append(str(target))
+            if hasattr(target, "top_role") and target.top_role > ctx.guild.me.top_role:
+                await send(f"I can't ban {target} — their top role is higher than mine.")
+                failures.append(str(target))
+                continue
+
+            if not admin and spanish_staff:
+                denial = self._spanish_banh_denial(ctx, target)
+                if denial:
+                    await send(denial)
                     continue
-
-            # Same author permission rules as ;ban: admins can ban anyone;
-            # designated helper roles can only ban recently-joined accounts
-            if hasattr(target, "joined_at"):
-                joined_at = discord.utils.utcnow() - target.joined_at
-            else:
-                # arbitrarily bigger than 30 days to fail the conditional
-                joined_at = timedelta(days=31)
-
-            perms = False
-            if hf.admin_check(ctx):
-                perms = True
-            else:
-                if joined_at < timedelta(days=30):
-                    if ctx.guild.id == JP_SERVER_ID:
-                        jp_staff_role = 543721608506900480
-                        if ctx.guild.get_role(jp_staff_role) in ctx.author.roles:
-                            perms = True
-                    elif ctx.guild.id == SP_SERV_ID:
-                        sp_server_helper_role = 258819531193974784
-                        if ctx.guild.get_role(sp_server_helper_role) in ctx.author.roles:
-                            perms = True
-
-            if not perms:
-                raise commands.MissingPermissions(['ban_members'])
+            if not admin and japanese_staff:
+                joined_at = getattr(target, 'joined_at', None)
+                if not joined_at or discord.utils.utcnow() - joined_at >= timedelta(days=30):
+                    raise commands.MissingPermissions(['ban_members'])
 
             # DM the user the hacked account instructions before banning;
             # after the ban, a DM is only deliverable if a mutual server remains
@@ -852,7 +884,7 @@ class Submod(commands.Cog):
                                     delete_message_seconds=86400)
                 successes.append(target)
             except discord.HTTPException as e:
-                await utils.safe_send(ctx, f"Failed to ban {target}: `{e}`")
+                await send(f"Failed to ban {target}: `{e}`")
                 failures.append(str(target))
                 continue
 
@@ -879,9 +911,9 @@ class Submod(commands.Cog):
         # Send summary
         if successes:
             names = ", ".join(f"{u} ({u.id})" for u in successes)
-            await utils.safe_send(ctx, f"✅ Banned as hacked: {names}")
+            await send(f"✅ Banned as hacked: {names}")
         if failures:
-            await utils.safe_send(ctx, f"❌ Failed to ban: {', '.join(failures)}")
+            await send(f"❌ Failed to ban: {', '.join(failures)}")
 
     # ==================== Submod Config ====================
 
