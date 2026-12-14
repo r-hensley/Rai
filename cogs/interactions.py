@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import logging
 import os
 import re
 from typing import Union, List, Optional
@@ -14,6 +15,9 @@ from discord import app_commands, ui
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
 from .utils import ciri
+from .utils.active_staff import (
+    STAFF_ALERT_CHANNEL_ID, ActiveStaffReview, is_active_staff_ping, reported_message, resolve_staff_ping,
+)
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BANS_CHANNEL_ID = 329576845949534208
@@ -241,19 +245,25 @@ class Interactions(commands.Cog):
         regex_result: List[str] = re.findall(r'<?@?!?(\d{17,22})>?', users)
 
         slash = isinstance(ctx, discord.Interaction)
+        active_staff_ping = not slash and is_active_staff_ping(ctx.message)
 
         channel = ctx.channel
-        last_message: discord.Message = ctx.channel.last_message
-        if not last_message:
-            last_message = [message async for message in channel.history(limit=1)][0]
-        jump_url = getattr(last_message, "jump_url", None)
+        if active_staff_ping:
+            jump_url = ctx.message.jump_url
+        else:
+            last_message: discord.Message = channel.last_message
+            if not last_message:
+                last_message = [message async for message in channel.history(limit=1)][0]
+            jump_url = getattr(last_message, "jump_url", None)
 
         # If it's a message with a staff ping, try to find if the user responded to a message in the report
         ref_msg = None
-        if not slash:
-            if reference := ctx.message.reference:
-                if ref_msg := reference.cached_message:
-                    regex_result.append(str(ref_msg.author.id))
+        if active_staff_ping:
+            ref_msg = await reported_message(ctx.message)
+        elif not slash and ctx.message.reference:
+            ref_msg = ctx.message.reference.cached_message
+        if ref_msg:
+            regex_result.append(str(ref_msg.author.id))
 
         if not regex_result:
             if slash:
@@ -316,7 +326,7 @@ class Interactions(commands.Cog):
             alarm_emb.description += f"\n- **Reported Users**: {user_id_str}"
         if ref_msg:
             alarm_emb.add_field(name="Reported message content",
-                                value=ref_msg.content[:1024])
+                                value=ref_msg.content[:1024] or "No text in the reported message.")
 
         button_author = discord.ui.Button(
             label='0', style=discord.ButtonStyle.primary)
@@ -435,47 +445,39 @@ class Interactions(commands.Cog):
         button_9.callback = button_9_callback
 
         async def solved_button_callback(button_interaction: discord.Interaction):
-            new_embed = msg.embeds[0]
-            new_embed.color = 0x77B255  # green background color of the checkmark ✅
-            new_embed.title = "~~Staff Ping~~ RESOLVED ✅"
-            new_embed.set_footer(
-                text=f"Resolved by {str(button_interaction.user)}")
-            await msg.edit(view=None, embed=new_embed)
-            await msg.add_reaction("✅")
+            await button_interaction.response.defer()
+            await resolve_staff_ping(msg, button_interaction.user)
 
         button_solved.callback = solved_button_callback
 
         guild_id = str(ctx.guild.id)
 
-        # Try to find the channel set by the staffping command first
-        mod_channel = None
-        mod_channel_id = self.bot.db['staff_ping'].get(
-            guild_id, {}).get("channel")
-        if mod_channel_id:
-            mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
-            if not mod_channel:
-                del self.bot.db['staff_ping'][guild_id]['channel']
-                # guild had a staff ping channel once but it seems it has been deleted
+        if active_staff_ping:
+            mod_channel = ctx.guild.get_channel_or_thread(STAFF_ALERT_CHANNEL_ID)
+        else:
+            # Prefer the staff ping channel, then the existing moderation channel fallbacks.
+            mod_channel = None
+            mod_channel_id = self.bot.db['staff_ping'].get(guild_id, {}).get("channel")
+            if mod_channel_id:
+                mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
+                if not mod_channel:
+                    del self.bot.db['staff_ping'][guild_id]['channel']
 
-        # Failed to find a staffping channel, search for a submod channel next
-        mod_channel_id = self.bot.db['submod_channel'].get(guild_id)
-        if not mod_channel and mod_channel_id:
-            mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
-            if not mod_channel:
-                del self.bot.db['submod_channel'][guild_id]
-                mod_channel_id = None
-                # guild had a submod channel once but it seems it has been deleted
+            mod_channel_id = self.bot.db['submod_channel'].get(guild_id)
+            if not mod_channel and mod_channel_id:
+                mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
+                if not mod_channel:
+                    del self.bot.db['submod_channel'][guild_id]
+                    mod_channel_id = None
 
-        # Failed to find a submod channel, search for mod channel
-        if not mod_channel and mod_channel_id:
-            mod_channel_id = self.bot.db['mod_channel'].get(guild_id)
-            mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
-            if not mod_channel:
-                del self.bot.db['mod_channel'][guild_id]
-                # guild had a mod channel once but it seems it has been deleted
+            if not mod_channel and mod_channel_id:
+                mod_channel_id = self.bot.db['mod_channel'].get(guild_id)
+                mod_channel = ctx.guild.get_channel_or_thread(mod_channel_id)
+                if not mod_channel:
+                    del self.bot.db['mod_channel'][guild_id]
 
-        if not mod_channel:
-            return  # this guild does not have any kind of mod channel configured
+            if not mod_channel:
+                return
 
         # Send notification to a mod channel
         # if it came from a slash command, insert a ping to staff here
@@ -493,7 +495,26 @@ class Interactions(commands.Cog):
                         staff_role_id = staff_role_id[0]
         if staff_role_id:
             content = f"<@&{staff_role_id}>"
-        msg = await utils.safe_send(mod_channel, content, embed=alarm_emb, view=view)
+        msg = None
+        if mod_channel:
+            try:
+                msg = await utils.safe_send(mod_channel, content, embed=alarm_emb, view=view)
+            except discord.HTTPException:
+                if not active_staff_ping:
+                    raise
+                logging.exception("Could not deliver Active Staff alert for ping %s", ctx.message.id)
+
+        if active_staff_ping and ref_msg and not ref_msg.author.bot and not ref_msg.webhook_id:
+            review = ActiveStaffReview(self.bot, ctx.message, ref_msg, msg)
+            try:
+                review.message = await utils.safe_reply(
+                    ctx.message, embed=review.embed, view=review, allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logging.exception("Could not post Active Staff review for ping %s", ctx.message.id)
+
+        if not msg:
+            return
 
         # Send notification to users who subscribe to mod pings
         for user_id in self.bot.db['staff_ping'].get(guild_id, {}).get('users', []):

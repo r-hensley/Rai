@@ -17,6 +17,7 @@ from openai.types.responses import Response
 
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
+from .utils.active_staff import ACTIVE_STAFF_ROLE_ID, is_active_staff_ping
 
 if TYPE_CHECKING:
     from Rai import Rai
@@ -764,14 +765,16 @@ class AI(commands.Cog):
                 print("Exception in log_rai_tracebacks:\n", e, traceback.format_exc())
             return
 
-        if not self.ai_features_enabled():
-            return
         if msg_in.author == self.bot.user:
             return
         if msg_in.author.bot:
             return
 
-        await self.mods_ping(msg)
+        ai_enabled = self.ai_features_enabled()
+        if ai_enabled or is_active_staff_ping(msg):
+            await self.mods_ping(msg)
+        if not ai_enabled:
+            return
         await self.sp_serv_other_language_detection(msg)
         await self.chatgpt_new_user_moderation(msg)
         await self.check_ryry_messages(msg)
@@ -821,23 +824,19 @@ class AI(commands.Cog):
             await asyncio.to_thread(store.record_text, traceback_text, msg.created_at.isoformat(), msg.id)
 
     async def mods_ping(self, msg: hf.RaiMessage):
-        if str(msg.guild.id) not in self.bot.db["staff_ping"]:
-            return
-        if "channel" not in self.bot.db["staff_ping"][str(msg.guild.id)]:
-            return
-
-        config = self.bot.db["staff_ping"][str(msg.guild.id)]
-        staff_role_id = config.get("role")
-        if not staff_role_id:
-            staff_role_id = self.bot.db["mod_role"].get(str(msg.guild.id), {}).get("id")
-            if isinstance(staff_role_id, list):
-                staff_role_id = staff_role_id[0]
-        if not staff_role_id:
-            return
-
-        staff_role = msg.guild.get_role(staff_role_id)
-        if not staff_role:
-            return
+        config = self.bot.db["staff_ping"].get(str(msg.guild.id), {})
+        if is_active_staff_ping(msg):
+            staff_role_id = ACTIVE_STAFF_ROLE_ID
+        else:
+            if "channel" not in config:
+                return
+            staff_role_id = config.get("role")
+            if not staff_role_id:
+                staff_role_id = self.bot.db["mod_role"].get(str(msg.guild.id), {}).get("id")
+                if isinstance(staff_role_id, list):
+                    staff_role_id = staff_role_id[0]
+            if not staff_role_id or not msg.guild.get_role(staff_role_id):
+                return
 
         if f"<@&{staff_role_id}>" in msg.content:
             edited_msg = re.sub(rf"<?@?&?{str(staff_role_id)}>? ?", "", msg.content)
