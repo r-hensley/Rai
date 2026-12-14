@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import unittest
@@ -9,7 +10,7 @@ import discord
 
 from cogs.logger import Logger, _audit_entry_starts_active_timeout
 from web_admin.public import add_copy_ids_link
-from tests.discord_fakes import discord_not_found, make_bot, make_channel, make_guild, make_thread
+from tests.discord_fakes import discord_not_found, make_bot, make_channel, make_guild, make_message, make_thread
 
 
 class _GuardedQueue:
@@ -232,3 +233,32 @@ class TestLogger(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.find_calls, 0)
         self.assertIn(logging_channel_id, logger.delete_log_queue)
         self.assertEqual(len(logger.delete_log_queue[logging_channel_id]), 1)
+        self.assertEqual(logger.delete_log_queue[logging_channel_id][0][2], old_message_id)
+
+    async def test_delete_log_links_resolve_once_per_post_and_return_partial_matches(self):
+        logger = Logger.__new__(Logger)
+        logger.delete_log_links = {}
+        logger.delete_log_posted = asyncio.Event()
+        logging_channel = make_channel(send=AsyncMock())
+        posted_log = make_message(channel=logging_channel)
+        logging_channel.send.return_value = posted_log
+        first = make_message(message_id=123456789012345678)
+        second_id = 123456789012345679
+        logger.delete_log_queue = {
+            logging_channel.id: [
+                (logging_channel, discord.Embed(), first.id, first),
+                (logging_channel, discord.Embed(), second_id, None),
+            ],
+        }
+
+        waiter = asyncio.create_task(logger.wait_for_delete_log_links([first.id, second_id]))
+        await asyncio.sleep(0)
+        self.assertFalse(waiter.done())
+        await logger.flush_delete_log_queue()
+
+        self.assertEqual(await asyncio.wait_for(waiter, timeout=1), [posted_log.jump_url])
+        self.assertEqual(
+            await logger.wait_for_delete_log_links([second_id, 123456789012345680], timeout=0),
+            [posted_log.jump_url],
+        )
+        self.assertEqual(await logger.wait_for_delete_log_links([123456789012345680], timeout=0), [])

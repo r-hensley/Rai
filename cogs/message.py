@@ -32,6 +32,7 @@ from .utils.hardcore_audit import (
 
 if TYPE_CHECKING:
     from Rai import Rai
+    from .logger import Logger
 
 MODCHAT_SERVER_ID = 257984339025985546
 RYRY_SPAM_CHAN = 275879535977955330
@@ -907,6 +908,32 @@ async def delete_antispam_messages(messages: list[hf.RaiMessage]) -> None:
             pass
 
 
+async def add_antispam_delete_log_links(review: discord.Message, logger: "Logger",
+                                        message_ids: list[int]) -> None:
+    if not review.embeds:
+        return
+    urls = await logger.wait_for_delete_log_links(message_ids)
+    if not urls:
+        return
+
+    embed = review.embeds[0].copy()
+    source_index = next(index for index, field in enumerate(embed.fields) if field.name == "Source")
+    embed.remove_field(source_index)
+    links = []
+    for index, url in enumerate(urls, start=1):
+        suffix = f" ({index})" if len(urls) > 1 else ""
+        links.append(f"[Link to deleted spam messages{suffix}]({url})")
+    for field_value in utils.split_text_into_segments("\n".join(links)):
+        if len(embed) + len("Source") + len(field_value) > 6000:
+            break
+        embed.add_field(name="Source", value=field_value, inline=False)
+
+    try:
+        await review.edit(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
 async def rollback_unposted_antispam_review(bot: "Rai",
                                             target: discord.Member,
                                             incident_entry: dict,
@@ -1126,6 +1153,16 @@ async def create_spanish_antispam_review(bot: "Rai",
         )
         embed = utils.red_embed(reason)
         embed.title = "General antispam review"
+        image_count = sum(
+            (attachment.content_type or "").startswith("image/")
+            for attachment in msg.attachments
+        )
+        if image_count:
+            embed.add_field(
+                name="Attachments",
+                value="1 image" if image_count == 1 else f"{image_count} images",
+                inline=False,
+            )
         embed.add_field(name="User", value=f"{msg.author} ({msg.author.id})", inline=False)
         embed.add_field(name="Initial action", value="Timed out for one hour", inline=False)
         embed.add_field(name="Source", value=f"[Jump to message]({msg.jump_url})", inline=False)
@@ -2510,7 +2547,7 @@ class Message(commands.Cog):
             claim_token = object()
             claims[claim_key] = claim_token
             try:
-                await create_spanish_antispam_review(
+                view = await create_spanish_antispam_review(
                     self.bot,
                     msg,
                     reason,
@@ -2524,6 +2561,16 @@ class Message(commands.Cog):
                 raise
             finally:
                 await delete_antispam_messages(matched_messages)
+
+            delete_config = self.bot.db.get('deletes', {}).get(str(msg.guild.id), {})
+            if view and delete_config.get('enable'):
+                logger = self.bot.get_cog("Logger")
+                message_ids = [
+                    message.id for message in matched_messages
+                    if message.channel.id not in DELETE_LOG_EXCLUDED_CHANNEL_IDS
+                ]
+                if logger and message_ids:
+                    await add_antispam_delete_log_links(view.message, logger, message_ids)
             return
 
         if action == 'ban':

@@ -9,6 +9,7 @@ import discord
 import pytest
 
 from tests.discord_fakes import (
+    make_attachment,
     make_bot,
     make_channel,
     make_guild,
@@ -37,6 +38,8 @@ finally:
 TARGET_ID = 555555555555555555
 STAFF_ID = 666666666666666666
 SOURCE_MESSAGE_ID = 777777777777777777
+DELETE_LOG_URL = "https://discord.com/channels/243838819743432704/444444444444444444/888888888888888889"
+SECOND_DELETE_LOG_URL = "https://discord.com/channels/243838819743432704/444444444444444444/888888888888888890"
 
 
 def discord_forbidden(*, code: int = 50013, message: str = "Missing Permissions"):
@@ -947,15 +950,26 @@ async def test_review_channel_resolver_rejects_cross_guild_fallback():
 
 
 @pytest.mark.asyncio
-async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(monkeypatch):
+@pytest.mark.parametrize(
+    ("image_count", "attachment_summary", "log_urls"),
+    [
+        (0, [], []),
+        (1, ["1 image"], [DELETE_LOG_URL]),
+        (3, ["3 images"], [DELETE_LOG_URL, SECOND_DELETE_LOG_URL]),
+    ],
+)
+async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(
+    monkeypatch, image_count, attachment_summary, log_urls,
+):
     incidents_channel = make_channel(
         channel_id=message_module.SP_INCIDENTS_CHANNEL_ID,
         send=AsyncMock(),
     )
     source_channel = make_channel(channel_id=222222222222222223)
+    matched_channel = make_channel(channel_id=222222222222222224)
     guild = make_guild(
         guild_id=message_module.SP_SERVER_ID,
-        channels=[incidents_channel, source_channel],
+        channels=[incidents_channel, source_channel, matched_channel],
     )
     guild.me = make_member(
         member_id=333333333333333333,
@@ -1001,14 +1015,31 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(monke
     entries = [old_entry]
 
     ctx = SimpleNamespace(author=target, guild=guild)
+    attachments = [
+        make_attachment(filename="notes.txt", content_type="text/plain"),
+        make_attachment(filename="unknown.bin"),
+    ]
+    attachments.extend(
+        make_attachment(filename=f"image-{index}.png", content_type="image/png")
+        for index in range(image_count)
+    )
     source_message = make_message(
         message_id=SOURCE_MESSAGE_ID,
         content="repeated message",
+        attachments=attachments,
         author=target,
         channel=source_channel,
         guild=guild,
         get_ctx=AsyncMock(),
         ctx=ctx,
+    )
+    matched_message = make_message(
+        message_id=SOURCE_MESSAGE_ID + 1,
+        content=source_message.content,
+        attachments=attachments,
+        author=target,
+        channel=matched_channel,
+        guild=guild,
     )
     prompt_message = make_message(
         message_id=888888888888888888,
@@ -1017,14 +1048,25 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(monke
         guild=guild,
         edit=AsyncMock(),
     )
-    incidents_channel.send.return_value = prompt_message
+
+    async def send_review(_content, *, embeds, **_kwargs):
+        prompt_message.embeds = embeds
+        return prompt_message
+
+    async def wait_for_match(_event, *, timeout, check):
+        assert check(matched_message)
+        return matched_message
+
+    incidents_channel.send.side_effect = send_review
+    logger = SimpleNamespace(wait_for_delete_log_links=AsyncMock(return_value=log_urls))
     bot = make_bot(
         db={
+            "deletes": {str(guild.id): {"enable": True}},
             "antispam": {
                 str(guild.id): {
                     "enable": True,
                     "ignored": [],
-                    "message_threshold": 1,
+                    "message_threshold": 2,
                     "time_threshold": 10,
                     # Spanish antispam must use a reversible timeout regardless
                     # of the configured punishment used by other servers.
@@ -1041,6 +1083,8 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(monke
             },
         },
         guilds=[guild],
+        get_cog=Mock(return_value=logger),
+        wait_for=AsyncMock(side_effect=wait_for_match),
         antispam_review_claims={},
     )
     modlog_config = bot.db["modlog"][str(guild.id)]
@@ -1069,9 +1113,29 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(monke
     target.ban.assert_not_awaited()
     target.kick.assert_not_awaited()
     source_message.delete.assert_awaited_once_with()
+    matched_message.delete.assert_awaited_once_with()
     incidents_channel.send.assert_awaited_once()
 
-    view = incidents_channel.send.await_args.kwargs["view"]
+    prompt_kwargs = incidents_channel.send.await_args.kwargs
+    embed, = prompt_kwargs["embeds"]
+    attachment_fields = [field.value for field in embed.fields if field.name == "Attachments"]
+    assert attachment_fields == attachment_summary
+    assert embed.image.url is None
+    logger.wait_for_delete_log_links.assert_awaited_once_with([source_message.id, matched_message.id])
+    if log_urls:
+        prompt_message.edit.assert_awaited_once()
+        updated_embed = prompt_message.edit.await_args.kwargs["embed"]
+        expected_links = f"[Link to deleted spam messages]({DELETE_LOG_URL})"
+        if len(log_urls) == 2:
+            expected_links = (
+                f"[Link to deleted spam messages (1)]({DELETE_LOG_URL})\n"
+                f"[Link to deleted spam messages (2)]({SECOND_DELETE_LOG_URL})"
+            )
+        assert [field.value for field in updated_embed.fields if field.name == "Source"] == [expected_links]
+    else:
+        prompt_message.edit.assert_not_awaited()
+
+    view = prompt_kwargs["view"]
     assert isinstance(view, message_module.AntispamReviewView)
     assert view.message is prompt_message
     assert view.expected_timeout == current_member.timed_out_until

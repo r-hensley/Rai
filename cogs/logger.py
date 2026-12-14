@@ -36,6 +36,7 @@ SPAN_WELCOME_CHAN_ID = 243838819743432704
 JP_SERV_JHO_ID = 189571157446492161
 ABELIAN_ID = 414873201349361664
 VOICE_LOG_RATE_LIMIT_COOLDOWN_SECONDS = 60
+DELETE_LOG_LINK_CACHE_SIZE = 2048
 
 
 def _audit_entry_starts_active_timeout(entry: discord.AuditLogEntry, now: datetime) -> bool:
@@ -56,8 +57,11 @@ class Logger(commands.Cog):
         self.bot.recently_removed_members = {}
         self.channel_audit_log_cooldowns: dict[int, float] = {}
         self.voice_log_cooldowns: dict[int, float] = {}
-        # Per-channel queue of (channel, embed, optional_message) tuples for batched delete logging.
-        self.delete_log_queue: dict[int, list[tuple]] = {}
+        self.delete_log_queue: dict[
+            int, list[tuple[discord.abc.Messageable, discord.Embed, int, discord.Message | None]]
+        ] = {}
+        self.delete_log_links: dict[int, str] = {}
+        self.delete_log_posted = asyncio.Event()
         self.flush_delete_log_queue.start()
 
     def cog_unload(self):
@@ -663,7 +667,7 @@ class Logger(commands.Cog):
         if url:
             emb.set_footer(text=f'#{message.channel.name}', icon_url=url)
 
-        self.delete_log_queue.setdefault(channel.id, []).append((channel, emb, message))
+        self.delete_log_queue.setdefault(channel.id, []).append((channel, emb, message.id, message))
 
     @commands.Cog.listener()
     async def on_message_delete(self, message):
@@ -697,6 +701,20 @@ class Logger(commands.Cog):
             # await self.module_disable_notification(message.guild, guild_config, 'message deletes')
             pass
 
+    async def wait_for_delete_log_links(self, message_ids: list[int], *, timeout: float = 20) -> list[str]:
+        """Wait for matching log posts and return each available jump URL once."""
+        try:
+            async with asyncio.timeout(timeout):
+                while not all(message_id in self.delete_log_links for message_id in message_ids):
+                    await self.delete_log_posted.wait()
+        except TimeoutError:
+            pass
+        return list(dict.fromkeys(
+            self.delete_log_links[message_id]
+            for message_id in message_ids
+            if message_id in self.delete_log_links
+        ))
+
     @tasks.loop(seconds=5)
     async def flush_delete_log_queue(self):
         """Send queued delete-log embeds in batches to avoid Discord 429 rate-limit errors.
@@ -717,7 +735,14 @@ class Logger(commands.Cog):
                     # The calling code already catches Forbidden/HTTPException so safe_send's
                     # extra guards are not needed here.
                     log_msg = await channel.send(embeds=embeds)
-                    for _, _, attachment_msg in batch:
+                    self.delete_log_links.update(
+                        (message_id, log_msg.jump_url) for _, _, message_id, _ in batch
+                    )
+                    while len(self.delete_log_links) > DELETE_LOG_LINK_CACHE_SIZE:
+                        del self.delete_log_links[next(iter(self.delete_log_links))]
+                    self.delete_log_posted.set()
+                    self.delete_log_posted = asyncio.Event()
+                    for _, _, _, attachment_msg in batch:
                         if attachment_msg and (attachment_msg.attachments or attachment_msg.embeds):
                             await hf.send_attachments_to_thread_on_message(log_msg, attachment_msg)
                 except (discord.HTTPException, discord.Forbidden):
@@ -814,7 +839,7 @@ class Logger(commands.Cog):
                 emb.timestamp = original_timestamp
                 emb.set_footer(text=f"{age} ago")
                 self.delete_log_queue.setdefault(logging_channel.id, []).append(
-                    (logging_channel, emb, None)
+                    (logging_channel, emb, payload.message_id, None)
                 )
                 return
             else:  # edits
