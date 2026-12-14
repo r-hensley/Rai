@@ -15,7 +15,7 @@ from collections import deque, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from typing import Optional, List, Union, Tuple, Iterable, Callable, Any, TYPE_CHECKING
+from typing import Optional, List, Union, Tuple, Iterable, Sequence, Callable, Any, TYPE_CHECKING
 from unittest.mock import Mock
 from urllib.parse import urlparse
 
@@ -72,6 +72,7 @@ HACKED_ACCOUNT_BAN_REASON = (
     "-# If this was a mistake, please submit an appeal ticket: https://discord.gg/pnHEGPah8X"
 )
 AUTO_BAN_DM_TIMEOUT_SECONDS = 10
+TIMEOUT_MODLOG_TYPES = frozenset({'Mute', 'Timeout', 'AutoMod Timeout'})
 
 
 def setup(bot, loop: asyncio.AbstractEventLoop):
@@ -451,13 +452,80 @@ def format_interval(interval: Union[timedelta, int, float], show_minutes=True,
         return f"0{unit}"
 
 
+def _append_modlog_entry(member_modlog: list[dict], entry: dict, *,
+                         replaced_timeouts: tuple[dict, ...] = (), incident_id: str | None = None) -> None:
+    if entry['type'] == 'Ban' and (replaced_timeouts or incident_id):
+        replaced_ids = {id(record) for record in replaced_timeouts}
+        member_modlog[:] = [
+            record for record in member_modlog
+            if record.get('type') not in TIMEOUT_MODLOG_TYPES or not (
+                id(record) in replaced_ids or (incident_id and record.get('antispam_incident_id') == incident_id)
+            )
+        ]
+    member_modlog.append(entry)
+
+
+def _matches_timeout_expiry(entry: dict, expires_at: datetime) -> bool:
+    incident_expiry = entry.get('antispam_timeout_until')
+    try:
+        if incident_expiry:
+            return abs(datetime.fromisoformat(incident_expiry) - expires_at) < timedelta(seconds=1)
+
+        # Older entries store the start rounded down to the minute and a duration string.
+        recorded_at = datetime.strptime(entry['date'], '%Y/%m/%d %H:%M UTC').replace(tzinfo=timezone.utc)
+        _, (days, hours, minutes, seconds) = parse_time(''.join(entry['length'].split()))
+        duration = timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return duration > timedelta(0) and timedelta(0) <= expires_at - recorded_at - duration < timedelta(minutes=1)
+
+
+def _find_active_timeout_entry(entries: Sequence[dict], expires_at: datetime) -> dict | None:
+    matches = []
+    for record in reversed(entries):
+        if record.get('type') in {'Ban', 'Unmute'}:
+            break
+        if record.get('type') in TIMEOUT_MODLOG_TYPES and _matches_timeout_expiry(record, expires_at):
+            matches.append(record)
+    return matches[0] if len(matches) == 1 else None
+
+
+def find_ban_timeouts(ctx: commands.Context, target: discord.Member | discord.User,
+                      reason: str) -> tuple[dict, ...]:
+    """Find a timeout linked by the replied-to message or by the active sanction and its reason."""
+    entries = here.bot.db.get('modlog', {}).get(str(ctx.guild.id), {}).get(str(target.id), ())
+    reference = getattr(getattr(ctx, 'message', None), 'reference', None)
+    if reference and reference.message_id:
+        source_id = str(reference.message_id)
+        linked = tuple(
+            record for record in entries if record.get('type') in TIMEOUT_MODLOG_TYPES and (
+                record.get('antispam_incident_id') == source_id
+                or (record.get('jump_url') or '').rsplit('/', 1)[-1] == source_id
+            )
+        )
+        if linked:
+            return linked
+
+    expires_at = getattr(target, 'timed_out_until', None)
+    if expires_at is None or expires_at <= discord.utils.utcnow():
+        return ()
+
+    normalized_reason = ' '.join(reason.casefold().split())
+    if not normalized_reason:
+        return ()
+    match = _find_active_timeout_entry(entries, expires_at)
+    if match and ' '.join((match.get('reason') or '').casefold().split()) == normalized_reason:
+        return (match,)
+    return ()
+
+
 def add_to_modlog(ctx: Optional[commands.Context],
                   user: Union[discord.Member, List[Union[discord.Member, discord.User, discord.Guild, None]]],
                   modlog_type: str,
                   reason: str,
                   silent: bool,
                   length: Union[str, timedelta] = None,  # length str is something like "24h", "3d 2h", etc
-                  datetime_in: datetime = None):
+                  datetime_in: datetime = None, *, incident_id: str | None = None):
     """
     - ctx: a context object, or can be 'None'
     if ctx is None, then user should be a list of [member, guild]
@@ -468,6 +536,7 @@ def add_to_modlog(ctx: Optional[commands.Context],
     - silent: whether the event was silent (didn't ping the user)
     - length: for temporary mutes and bans, the length of the mute or ban.
     - date: if specified, will set the date that the modlog entry was created
+    - incident_id: links an antispam ban to the timeout from its review
     """
     if ctx:
         if ctx.message:
@@ -499,14 +568,85 @@ def add_to_modlog(ctx: Optional[commands.Context],
     else:
         date = datetime_in.strftime("%Y/%m/%d %H:%M UTC")
 
-    config.setdefault(str(user_id), []).append({'type': modlog_type,
-                                                'reason': reason,
-                                                'date': date,
-                                                'silent': silent,
-                                                'length': length,
-                                                'author_id': ctx.author.id if ctx else None,
-                                                'jump_url': jump_url})
+    _append_modlog_entry(config.setdefault(str(user_id), []), {
+        'type': modlog_type,
+        'reason': reason,
+        'date': date,
+        'silent': silent,
+        'length': length,
+        'author_id': ctx.author.id if ctx else None,
+        'jump_url': jump_url,
+    }, incident_id=incident_id)
     return config
+
+
+def hacked_account_ban_embed(guild: discord.Guild) -> discord.Embed:
+    return discord.Embed(
+        title=f"You've been banned from {guild.name}",
+        description=HACKED_ACCOUNT_BAN_REASON,
+        color=discord.Color.blue(),
+    )
+
+
+async def _restore_timeout_after_failed_ban(guild: discord.Guild, member: discord.Member,
+                                            expires_at: datetime) -> None:
+    try:
+        current = await guild.fetch_member(member.id)
+    except discord.NotFound:
+        return
+
+    now = discord.utils.utcnow()
+    current_timeout = current.timed_out_until
+    if (current.joined_at == member.joined_at and expires_at > now
+            and (current_timeout is None or current_timeout <= now)):
+        await current.edit(timed_out_until=expires_at, reason="Restoring timeout after a failed hacked-account ban")
+
+
+async def ban_hacked_account(guild: discord.Guild, target: discord.User | discord.Member,
+                             moderator: discord.Member) -> tuple[tuple[dict, ...], str]:
+    """Clear the current timeout before banning and return the replaced log and any cleanup warning."""
+    timeout_warning = ""
+    try:
+        member = await guild.fetch_member(target.id)
+    except discord.NotFound:
+        member = None
+    except discord.HTTPException:
+        member = None
+        timeout_warning = "I couldn't check whether the user had an active timeout."
+
+    cleared_until = None
+    replaced_timeouts = ()
+    expires_at = member.timed_out_until if member is not None else None
+    if member is not None and expires_at is not None and expires_at > discord.utils.utcnow():
+        entries = here.bot.db.get('modlog', {}).get(str(guild.id), {}).get(str(target.id), ())
+        active_timeout = _find_active_timeout_entry(entries, expires_at)
+        try:
+            await member.edit(timed_out_until=None, reason=f"Hacked-account ban requested by {moderator} ({moderator.id})")
+        except discord.HTTPException:
+            timeout_warning = "I couldn't clear the user's active timeout before banning."
+        else:
+            cleared_until = expires_at
+            if active_timeout is not None:
+                replaced_timeouts = (active_timeout,)
+
+    reason = f"*by* {moderator.mention} ({moderator.name})\n**Reason:** {HACKED_ACCOUNT_BAN_REASON}"
+    try:
+        await guild.ban(target, reason=reason, delete_message_seconds=86400)
+    except discord.HTTPException as ban_error:
+        if member is not None and cleared_until is not None:
+            try:
+                await _restore_timeout_after_failed_ban(guild, member, cleared_until)
+            except discord.HTTPException as restore_error:
+                raise discord.HTTPException(ban_error.response, {
+                    'code': ban_error.code,
+                    'message': f"{ban_error.text}\nI couldn't restore the original timeout: {restore_error}",
+                }) from restore_error
+        raise
+
+    timed_bans = here.bot.db.get('bans', {}).get(str(guild.id), {}).get('timed_bans', {})
+    timed_bans.pop(str(target.id), None)
+    return replaced_timeouts, timeout_warning
+
 
 async def auto_ban(
     member: discord.Member,
@@ -1016,7 +1156,7 @@ class ModlogEntry:
         self.reason = reason
         self.silent = silent
 
-    def add_to_modlog(self):
+    def add_to_modlog(self, *, replaced_timeouts: tuple[dict, ...] = ()):
         jump_url: Optional[str] = None
         if self.ctx:  # someone called a Rai command like ;ban or ;mute
             if self.ctx.message:
@@ -1037,7 +1177,7 @@ class ModlogEntry:
                  'length': self.length,
                  'author_id': self.ctx.author.id if self.ctx else None,
                  'jump_url': jump_url}
-        member_modlog.append(entry)
+        _append_modlog_entry(member_modlog, entry, replaced_timeouts=replaced_timeouts)
         # Keep a reference to this exact entry dict so update_reason() can edit
         # the persisted modlog data later, not just this Python object.
         self._entry = entry
@@ -1049,47 +1189,6 @@ class ModlogEntry:
             return  # add_to_modlog() was never called (or failed) for this entry
         self._entry['reason'] = new_reason
         self.reason = new_reason
-
-
-def is_muted(guild: discord.Guild, user: Union[discord.Member, discord.User]) -> bool:
-    """Returns True if `user` currently has an active mute in `guild`.
-
-    Mutes are implemented using Discord's native timeout feature (see
-    ChannelMods.mute()/.unmute()), so this checks Member.is_timed_out().
-    `user` may be passed as either a discord.Member or discord.User (some
-    callers, like Actions.ban(), can receive either) - it's resolved against
-    the guild's member cache rather than trusting the passed-in type, since a
-    stale/plain User object would otherwise never register as muted even if
-    the person is a timed-out member of the guild.
-    """
-    member = user if isinstance(user, discord.Member) and user.guild.id == guild.id \
-        else guild.get_member(user.id)
-    if not member:
-        return False
-    return member.is_timed_out()
-
-
-def remove_last_mute_log(guild: discord.Guild, user: Union[discord.Member, discord.User]) -> bool:
-    """Removes the most recent 'Mute' modlog entry for `user` in `guild`, if any.
-
-    Only the single most recent 'Mute' entry is removed; older mutes and all
-    other modlog entries (bans, warns, unmutes, etc.) are left untouched.
-    Returns True if an entry was found and removed, False otherwise.
-    """
-    guild_modlogs = here.bot.db['modlog'].get(str(guild.id))
-    if not guild_modlogs:
-        return False
-
-    user_modlog = guild_modlogs.get(str(user.id))
-    if not user_modlog:
-        return False
-
-    for index in range(len(user_modlog) - 1, -1, -1):
-        if user_modlog[index].get('type') == 'Mute':
-            del user_modlog[index]
-            return True
-
-    return False
 
 
 @dataclass

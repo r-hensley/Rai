@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import re
 import os
 from collections import Counter
@@ -618,10 +619,9 @@ class Submod(commands.Cog):
                         self.bot, ctx.guild.id, target.id, edit_state,
                     )
 
-                # Capture the timeout before the ban removes the member from the guild.
-                was_muted = hf.is_muted(ctx.guild, target)
                 # The event logger waits until the ban result and saved record are ready.
                 async with edit_state.lock if edit_state is not None else nullcontext():
+                    replaced_timeouts = hf.find_ban_timeouts(ctx, target, reason)
                     try:
                         await ctx.guild.ban(target, reason=ban_reason,
                                             delete_message_seconds=view.delete_message_seconds)
@@ -632,10 +632,6 @@ class Submod(commands.Cog):
                         await utils.safe_send(ctx, f"I couldn't ban {target.mention}: `{e}`")
                         failures.append(target)
                     else:
-                        # Preserve the mute history if Discord rejects the ban.
-                        if was_muted:
-                            hf.remove_last_mute_log(ctx.guild, target)
-
                         # calculate length of temporary ban
                         if length:
                             default_config = {'enable': False, 'channel': None, 'timed_bans': {}}
@@ -664,7 +660,7 @@ class Submod(commands.Cog):
                                                       guild=ctx.guild, ctx=ctx,
                                                       length=length_str, reason=reason,
                                                       silent=view.silent)
-                        modlog_entry.add_to_modlog()
+                        modlog_entry.add_to_modlog(replaced_timeouts=replaced_timeouts)
                         if edit_state is not None:
                             edit_state.modlog_entry = modlog_entry
                             edit_state.current_reason = reason
@@ -793,8 +789,6 @@ class Submod(commands.Cog):
             return
 
         hacked_reason = hf.HACKED_ACCOUNT_BAN_REASON
-        author_tag = f"*by* {ctx.author.mention} ({ctx.author.name})\n**Reason:** "
-        ban_reason = f"{author_tag}{hacked_reason}"
 
         successes = []
         failures = []
@@ -827,34 +821,20 @@ class Submod(commands.Cog):
             # DM the user the hacked account instructions before banning;
             # after the ban, a DM is only deliverable if a mutual server remains
             silent = False
-            embed = discord.Embed(
-                title=f"You've been banned from {ctx.guild.name}",
-                description=hacked_reason,
-                color=discord.Color.blue()
-            )
             try:
-                await target.send(embed=embed)
+                await target.send(embed=hf.hacked_account_ban_embed(ctx.guild))
             except discord.HTTPException:
                 silent = True
 
             # Ban with 1 day message deletion
+            replaced_timeouts = hf.find_ban_timeouts(ctx, target, hacked_reason)
             try:
-                await ctx.guild.ban(target, reason=ban_reason,
-                                    delete_message_seconds=86400)
+                cleared_timeouts, timeout_warning = await hf.ban_hacked_account(ctx.guild, target, ctx.author)
                 successes.append(target)
             except discord.HTTPException as e:
                 await send(f"Failed to ban {target}: `{e}`")
                 failures.append(str(target))
                 continue
-
-            # If the user was scheduled to be unbanned at some point,
-            # delete the entry, making this a permanent ban
-            try:
-                g_id = str(ctx.guild.id)
-                if str(target.id) in self.bot.db['bans'][g_id]['timed_bans']:
-                    del self.bot.db['bans'][g_id]['timed_bans'][str(target.id)]
-            except KeyError:
-                pass
 
             # Add to modlog
             modlog_entry = hf.ModlogEntry(
@@ -865,7 +845,9 @@ class Submod(commands.Cog):
                 reason=hacked_reason,
                 silent=silent
             )
-            modlog_entry.add_to_modlog()
+            modlog_entry.add_to_modlog(replaced_timeouts=(*replaced_timeouts, *cleared_timeouts))
+            if timeout_warning:
+                await send(f"⚠️ {target.mention}: {timeout_warning}", allowed_mentions=discord.AllowedMentions.none())
 
         # Send summary
         if successes:
@@ -1197,4 +1179,8 @@ class Submod(commands.Cog):
 
 
 async def setup(bot):
+    # A running bot can still have the helper module from before the shared ban flow.
+    if not hasattr(hf, 'ban_hacked_account'):
+        importlib.reload(hf)
+        hf.setup(bot=bot, loop=asyncio.get_running_loop())
     await bot.add_cog(Submod(bot))

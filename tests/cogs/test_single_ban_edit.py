@@ -84,7 +84,6 @@ def ban_case(monkeypatch):
         monkeypatch.setattr(submod.utils, 'safe_send', send)
         monkeypatch.setattr(hf.here, 'bot', bot)
         monkeypatch.setattr(hf, 'admin_check', lambda _: True)
-        monkeypatch.setattr(hf, 'is_muted', lambda *_: False)
         monkeypatch.setattr(hf, 'suspected_spam_activity_flag', AsyncMock(return_value=False))
         monkeypatch.setattr(hf, 'excessive_dm_activity', AsyncMock(return_value=False))
         monkeypatch.setattr(hf, 'args_discriminator', lambda _: SimpleNamespace(
@@ -162,12 +161,61 @@ async def test_bulk_bans_keep_existing_ui(ban_case, logging_enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('timeout_type', ['Mute', 'Timeout', 'AutoMod Timeout'])
+async def test_successful_ban_removes_only_the_matching_active_timeout(ban_case, timeout_type):
+    case = ban_case()
+    target = case.targets[0]
+    started = discord.utils.utcnow().replace(second=0, microsecond=0) - timedelta(minutes=10)
+    target.timed_out_until = started + timedelta(hours=1, seconds=10)
+    current = {
+        'type': timeout_type, 'reason': 'Original ban reason', 'length': '1h',
+        'date': started.strftime('%Y/%m/%d %H:%M UTC'),
+    }
+    older = current | {'date': (started - timedelta(days=1)).strftime('%Y/%m/%d %H:%M UTC')}
+    unrelated = older | {'reason': 'An unrelated incident'}
+    warning = {'type': 'Warning'}
+    entries = [older, warning, unrelated, current]
+    guild_modlog = case.bot.db['modlog'][str(case.guild.id)]
+    guild_modlog[str(case.targets[0].id)] = entries
+    guild_modlog['other_member'] = [{'type': 'Mute'}]
+
+    await run_ban(case)
+
+    assert entries[:-1] == [older, warning, unrelated]
+    assert entries[-1]['type'] == 'Ban'
+    assert guild_modlog['other_member'] == [{'type': 'Mute'}]
+
+
+@pytest.mark.asyncio
+async def test_ban_preserves_timeouts_when_the_active_sanction_cannot_be_distinguished(ban_case):
+    case = ban_case()
+    started = discord.utils.utcnow().replace(second=0, microsecond=0) - timedelta(minutes=10)
+    target = case.targets[0]
+    target.timed_out_until = started + timedelta(hours=1, seconds=10)
+    candidate = {
+        'type': 'Mute', 'reason': 'Original ban reason', 'length': '1h',
+        'date': started.strftime('%Y/%m/%d %H:%M UTC'),
+    }
+    previous_logs = [candidate, candidate | {'reason': 'A different incident in the same minute'}]
+    entries = previous_logs.copy()
+    case.bot.db['modlog'][str(case.guild.id)][str(target.id)] = entries
+
+    await run_ban(case)
+
+    assert entries[:-1] == previous_logs
+    assert entries[-1]['type'] == 'Ban'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fails,confirmed', [(True, True), (False, False)])
 async def test_failed_or_cancelled_ban_has_no_edit_button_or_saved_ban(ban_case, fails, confirmed):
     case = ban_case(fails=fails, confirmed=confirmed)
+    previous_logs = [{'type': kind} for kind in ('Mute', 'Timeout', 'AutoMod Timeout')]
+    entries = case.bot.db['modlog'][str(case.guild.id)].setdefault(str(case.targets[0].id), [])
+    entries.extend(previous_logs)
     await run_ban(case)
     assert all(item.message.view is None for item in case.sends)
-    assert str(case.targets[0].id) not in case.bot.db['modlog'][str(case.guild.id)]
+    assert entries == previous_logs
     for state in getattr(case.bot, 'pending_ban_edits', {}).values():
         assert state.modlog_entry is None
         assert not state.lock.locked()

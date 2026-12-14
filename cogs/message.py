@@ -693,20 +693,26 @@ class AntispamReviewView(utils.RaiView):
             return
         await interaction.response.send_modal(AntispamBanReasonModal(self))
 
-    async def submit_ban(self, interaction: discord.Interaction, reason: str, silent: bool) -> None:
+    async def submit_ban(self, interaction: discord.Interaction, reason: str, silent: bool,
+                         *, as_hacked: bool = False) -> None:
         if await self.reject_unavailable_action(interaction):
             return
 
         self.action_in_progress = True
         await interaction.response.defer()
 
+        if as_hacked:
+            reason = hf.HACKED_ACCOUNT_BAN_REASON
+            silent = False
         actual_silent = silent
         dm_sent = False
         if silent:
             notification_status = "Silent (no DM sent)"
         else:
             try:
-                await self.target.send(embed=incident_ban_dm_embed(interaction.guild, reason))
+                dm_embed = (hf.hacked_account_ban_embed(interaction.guild) if as_hacked
+                            else incident_ban_dm_embed(interaction.guild, reason))
+                await self.target.send(embed=dm_embed)
                 dm_sent = True
                 actual_silent = False
                 notification_status = "DM sent with the reason and appeal link"
@@ -714,9 +720,13 @@ class AntispamReviewView(utils.RaiView):
                 actual_silent = True
                 notification_status = "DM could not be delivered; ban completed silently"
 
+        timeout_warning = ""
         try:
-            await interaction.guild.ban(self.target, reason=reason)
-        except (discord.Forbidden, discord.HTTPException) as exc:
+            if as_hacked:
+                _, timeout_warning = await hf.ban_hacked_account(interaction.guild, self.target, interaction.user)
+            else:
+                await interaction.guild.ban(self.target, reason=reason)
+        except discord.HTTPException as exc:
             self.action_in_progress = False
             dm_notice = " The user was already sent the ban notification." if dm_sent else ""
             await interaction.followup.send(
@@ -734,6 +744,7 @@ class AntispamReviewView(utils.RaiView):
                 reason,
                 actual_silent,
                 None,
+                incident_id=self.incident_id,
             )
             if modlog_result is None:
                 modlog_warning = "Warning: the ban succeeded, but no modlog configuration was available.\n"
@@ -744,10 +755,13 @@ class AntispamReviewView(utils.RaiView):
         self.stop()
         self.release_claim()
 
+        if timeout_warning:
+            timeout_warning += "\n"
         result_content = (
             f"Banned {self.target.mention} after the antispam alert.\n"
             f"Reason: {discord.utils.escape_mentions(reason)}\n"
             f"Notification: {notification_status}\n"
+            f"{timeout_warning}"
             f"{modlog_warning}"
             f"-# Incident handled by {interaction.user.mention}"
         )
@@ -820,39 +834,44 @@ class AntispamBanReasonModal(utils.RaiModal, title="Ban User"):
             style=discord.TextStyle.paragraph,
             placeholder="Why should this user be banned?",
             default=prompt_view.reason[:400],
-            required=True,
+            required=False,
             min_length=3,
             max_length=400,
         )
-        self.notification = discord.ui.RadioGroup(
+        self.ban_type = discord.ui.RadioGroup(
             required=True,
             options=[
                 discord.RadioGroupOption(
-                    label="Send DM",
+                    label="Ban Silent",
+                    value="silent",
+                    description="Ban without sending the user a DM.",
+                ),
+                discord.RadioGroupOption(
+                    label="Ban",
                     value="dm",
                     description="Send the reason and appeal link before banning.",
                 ),
                 discord.RadioGroupOption(
-                    label="Silent",
-                    value="silent",
-                    description="Ban without sending the user a DM.",
+                    label="Ban as hacked",
+                    value="hacked",
+                    description="Send account recovery instructions and delete the last 24 hours of messages.",
                 ),
             ],
         )
         self.add_item(discord.ui.Label(
             text="Ban reason",
-            description="Saved to the modlog and shown to the user unless the ban is silent.",
+            description="Required for Ban and Ban Silent. Ban as hacked uses the preset reason.",
             component=self.reason,
         ))
         self.add_item(discord.ui.Label(
-            text="Notification",
-            description="Choose whether Rai should contact the user before banning.",
-            component=self.notification,
+            text="Ban type",
+            component=self.ban_type,
         ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        ban_type = self.ban_type.value
         reason = self.reason.value.strip()
-        if not reason:
+        if ban_type != "hacked" and len(reason) < 3:
             await interaction.response.send_message(
                 "Please enter a ban reason.",
                 ephemeral=True,
@@ -861,7 +880,8 @@ class AntispamBanReasonModal(utils.RaiModal, title="Ban User"):
         await self.prompt_view.submit_ban(
             interaction,
             reason,
-            silent=self.notification.value == "silent",
+            silent=ban_type == "silent",
+            as_hacked=ban_type == "hacked",
         )
 
 

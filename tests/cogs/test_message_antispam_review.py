@@ -93,6 +93,7 @@ def make_review_case(entries=None):
     expected_timeout = discord.utils.utcnow() + timedelta(hours=1)
     current_member = SimpleNamespace(
         id=target.id,
+        joined_at=discord.utils.utcnow() - timedelta(days=30),
         timed_out_until=expected_timeout,
         edit=AsyncMock(),
     )
@@ -205,10 +206,73 @@ async def test_ban_button_opens_antispam_reason_modal():
     modal = case.interaction.response.send_modal.await_args.args[0]
     assert isinstance(modal, message_module.AntispamBanReasonModal)
     assert modal.reason.value == case.view.reason
-    assert {(option.label, option.value) for option in modal.notification.options} == {
-        ("Send DM", "dm"),
-        ("Silent", "silent"),
-    }
+    assert [(option.label, option.value) for option in modal.ban_type.options] == [
+        ("Ban Silent", "silent"),
+        ("Ban", "dm"),
+        ("Ban as hacked", "hacked"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('choice, silent', [('dm', False), ('silent', True)])
+async def test_antispam_form_keeps_the_custom_reason_for_standard_bans(choice, silent):
+    case = make_review_case()
+    case.view.submit_ban = AsyncMock()
+    modal = message_module.AntispamBanReasonModal(case.view)
+    modal.reason._value = '  Repeated harassment  '
+    modal.ban_type._value = choice
+
+    await modal.on_submit(case.interaction)
+
+    case.view.submit_ban.assert_awaited_once_with(case.interaction, 'Repeated harassment', silent=silent, as_hacked=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fails', [False, True])
+async def test_antispam_hacked_ban_uses_the_preset_and_clears_timeouts_on_success(monkeypatch, fails):
+    unrelated = [{'type': kind} for kind in ('Timeout', 'Warning', 'Mute', 'AutoMod Timeout')]
+    linked = {'type': 'Mute', 'antispam_incident_id': str(SOURCE_MESSAGE_ID)}
+    previous_logs = [*unrelated, linked]
+    case = make_review_case(previous_logs.copy())
+    monkeypatch.setattr(message_module.hf.here, 'bot', case.bot)
+    timed_bans = {str(case.target.id): '2026/12/15 00:00 UTC'}
+    case.bot.db['bans'] = {str(case.guild.id): {'timed_bans': timed_bans}}
+
+    async def edit_member(*, timed_out_until, reason):
+        case.current_member.timed_out_until = timed_out_until
+
+    async def ban(*args, **kwargs):
+        assert case.current_member.timed_out_until is None
+        if fails:
+            raise discord_forbidden()
+
+    case.current_member.edit.side_effect = edit_member
+    case.guild.ban.side_effect = ban
+    modal = message_module.AntispamBanReasonModal(case.view)
+    modal.reason._value = ''
+    modal.ban_type._value = 'hacked'
+
+    await modal.on_submit(case.interaction)
+
+    reason = message_module.hf.HACKED_ACCOUNT_BAN_REASON
+    case.target.send.assert_awaited_once()
+    assert case.target.send.await_args.kwargs['embed'].description == reason
+    case.guild.ban.assert_awaited_once_with(
+        case.target, reason=f'*by* {case.staff.mention} ({case.staff.name})\n**Reason:** {reason}',
+        delete_message_seconds=86400,
+    )
+    if fails:
+        assert case.current_member.timed_out_until == case.expected_timeout
+        assert case.entries == previous_logs
+        assert str(case.target.id) in timed_bans
+        assert not case.view.is_finished()
+    else:
+        assert case.current_member.timed_out_until is None
+        assert case.entries[:-1] == unrelated
+        assert case.entries[-1]['type'] == 'Ban'
+        assert case.entries[-1]['reason'] == reason
+        assert str(case.target.id) not in timed_bans
+        assert case.view.is_finished()
 
 
 @pytest.mark.asyncio
@@ -332,6 +396,7 @@ async def test_silent_ban_succeeds_and_releases_review_claim(monkeypatch):
         "Repeated harassment",
         True,
         None,
+        incident_id=case.incident_id,
     )
     assert case.claim_key not in case.bot.antispam_review_claims
     assert all(item.disabled for item in case.view.children)

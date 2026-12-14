@@ -1,6 +1,7 @@
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -8,6 +9,22 @@ from discord.ext import commands
 
 from cogs import submod
 from tests.discord_fakes import make_bot, make_context, make_guild, make_interaction, make_member, make_role
+
+
+@pytest.mark.asyncio
+async def test_submod_reload_refreshes_a_stale_ban_helper(monkeypatch):
+    bot = make_bot(add_cog=AsyncMock())
+    reload_module = Mock()
+    setup_helpers = Mock()
+    monkeypatch.delattr(submod.hf, 'ban_hacked_account')
+    monkeypatch.setattr(submod.importlib, 'reload', reload_module)
+    monkeypatch.setattr(submod.hf, 'setup', setup_helpers)
+
+    await submod.setup(bot)
+
+    reload_module.assert_called_once_with(submod.hf)
+    setup_helpers.assert_called_once_with(bot=bot, loop=asyncio.get_running_loop())
+    bot.add_cog.assert_awaited_once()
 
 
 @pytest.fixture
@@ -18,7 +35,14 @@ def banh_case(monkeypatch):
         author = make_member(member_id=111111111111111111, guild=guild,
                              roles=[make_role(role_id=role_id, guild=guild)])
         target = make_member(member_id=222222222222222222, guild=guild, top_role=1,
-                             joined_at=discord.utils.utcnow() - timedelta(days=730), send=AsyncMock())
+                             joined_at=discord.utils.utcnow() - timedelta(days=730), send=AsyncMock(),
+                             timed_out_until=None)
+
+        async def edit_member(*, timed_out_until, reason):
+            target.timed_out_until = timed_out_until
+
+        target.edit = AsyncMock(side_effect=edit_member)
+        guild.fetch_member = AsyncMock(return_value=target)
         bot = make_bot(db={'modlog': {}})
         interaction = make_interaction(guild=guild, user=author)
         ctx = make_context(guild=guild, author=author, bot=bot, channel=interaction.channel,
@@ -35,6 +59,20 @@ def banh_case(monkeypatch):
     return make_case
 
 
+def give_active_timeout(case):
+    expires_at = discord.utils.utcnow() + timedelta(minutes=30)
+    case.target.timed_out_until = expires_at
+    active = {'type': 'Mute', 'reason': 'Repeated spam', 'antispam_timeout_until': expires_at.isoformat()}
+    older = active | {'antispam_timeout_until': (expires_at - timedelta(days=1)).isoformat()}
+    entries = [older, active]
+    case.ctx.bot.db['modlog'][str(case.guild.id)] = {str(case.target.id): entries}
+    return expires_at, entries
+
+
+def forbidden(message='Missing permissions'):
+    return discord.Forbidden(SimpleNamespace(status=403, reason='Forbidden'), message)
+
+
 async def invoke_slash(case):
     command = case.cog.slash_cmd_banh
     case.interaction.permissions = discord.Permissions.none()
@@ -48,6 +86,9 @@ async def invoke_slash(case):
 @pytest.mark.parametrize('slash', [True, False])
 async def test_staff_can_ban_longtime_accounts_and_are_named_in_the_record(banh_case, role_id, slash):
     case = banh_case(role_id=role_id)
+    previous_logs = [{'type': kind} for kind in ('AutoMod Timeout', 'Warning', 'Mute', 'Timeout')]
+    records = previous_logs.copy()
+    case.ctx.bot.db['modlog'][str(case.guild.id)] = {str(case.target.id): records}
     if slash:
         await invoke_slash(case)
         case.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
@@ -60,16 +101,114 @@ async def test_staff_can_ban_longtime_accounts_and_are_named_in_the_record(banh_
     assert case.guild.ban.await_args.kwargs['delete_message_seconds'] == 86400
     assert case.ctx.author.mention in case.guild.ban.await_args.kwargs['reason']
     assert case.target.send.await_args.kwargs['embed'].description == submod.hf.HACKED_ACCOUNT_BAN_REASON
+    case.target.edit.assert_not_awaited()
 
-    records = case.ctx.bot.db['modlog'][str(case.guild.id)][str(case.target.id)]
-    assert len(records) == 1
-    assert records[0]['author_id'] == case.ctx.author.id
-    assert records[0]['type'] == 'Ban'
+    assert records[:-1] == previous_logs
+    assert records[-1]['type'] == 'Ban'
+    assert records[-1]['author_id'] == case.ctx.author.id
 
     case.send.assert_awaited_once()
     assert case.send.await_args.args[1] == f"✅ {case.ctx.author.mention} banned {case.target} ({case.target.id}) as hacked."
     assert case.send.await_args.kwargs['allowed_mentions'].to_dict()['parse'] == []
     assert case.send.await_args.kwargs.get('ephemeral', False) == slash
+
+
+@pytest.mark.asyncio
+async def test_prefix_banh_as_a_reply_removes_only_the_linked_timeout(banh_case):
+    case = banh_case()
+    case.ctx.interaction = None
+    case.ctx.message.reference = SimpleNamespace(message_id=555555555555555555)
+    linked = {'type': 'Mute', 'antispam_incident_id': '555555555555555555', 'reason': 'Repeated spam'}
+    unrelated = linked | {'antispam_incident_id': '444444444444444444'}
+    records = [unrelated, linked]
+    case.ctx.bot.db['modlog'][str(case.guild.id)] = {str(case.target.id): records}
+
+    await case.cog.prefix_cmd_banh.callback(case.cog, case.ctx, args_in=case.target.mention)
+
+    assert records[0] is unrelated
+    assert [entry['type'] for entry in records] == ['Mute', 'Ban']
+
+
+@pytest.mark.asyncio
+async def test_banh_clears_the_active_timeout_before_banning_and_keeps_older_history(banh_case):
+    case = banh_case()
+    _, entries = give_active_timeout(case)
+    older = entries[0]
+
+    async def ban(*args, **kwargs):
+        assert case.target.timed_out_until is None
+
+    case.guild.ban.side_effect = ban
+
+    await invoke_slash(case)
+
+    case.target.edit.assert_awaited_once()
+    assert case.target.edit.await_args.kwargs['timed_out_until'] is None
+    assert entries[0] is older
+    assert [entry['type'] for entry in entries] == ['Mute', 'Ban']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('newer_timeout', [False, True])
+async def test_failed_banh_restores_the_original_timeout_unless_replaced(banh_case, newer_timeout):
+    case = banh_case()
+    original_expiry, entries = give_active_timeout(case)
+    previous_logs = entries.copy()
+    replacement_expiry = original_expiry + timedelta(hours=1)
+
+    async def ban(*args, **kwargs):
+        assert case.target.timed_out_until is None
+        if newer_timeout:
+            case.target.timed_out_until = replacement_expiry
+        raise forbidden()
+
+    case.guild.ban.side_effect = ban
+
+    await invoke_slash(case)
+
+    edits = [call.kwargs['timed_out_until'] for call in case.target.edit.await_args_list]
+    assert edits == ([None] if newer_timeout else [None, original_expiry])
+    assert case.target.timed_out_until == (replacement_expiry if newer_timeout else original_expiry)
+    assert entries == previous_logs
+
+
+@pytest.mark.asyncio
+async def test_banh_reports_a_timeout_it_could_not_clear_and_still_bans(banh_case):
+    case = banh_case()
+    expires_at, entries = give_active_timeout(case)
+    previous_logs = entries.copy()
+    case.target.edit.side_effect = forbidden()
+
+    await invoke_slash(case)
+
+    case.guild.ban.assert_awaited_once()
+    assert case.target.timed_out_until == expires_at
+    assert entries[:-1] == previous_logs
+    assert "couldn't clear" in case.send.await_args_list[0].args[1]
+
+
+@pytest.mark.asyncio
+async def test_banh_reports_both_failures_if_it_cannot_restore_the_timeout(banh_case):
+    case = banh_case()
+    _, entries = give_active_timeout(case)
+    previous_logs = entries.copy()
+    case.guild.ban.side_effect = forbidden('Ban denied')
+    clear_timeout = case.target.edit.side_effect
+
+    async def edit_member(*, timed_out_until, reason):
+        if timed_out_until is not None:
+            raise forbidden()
+        await clear_timeout(timed_out_until=timed_out_until, reason=reason)
+
+    case.target.edit.side_effect = edit_member
+
+    await invoke_slash(case)
+
+    failure = case.send.await_args_list[0].args[1]
+    assert 'Failed to ban' in failure
+    assert 'Ban denied' in failure
+    assert "couldn't restore the original timeout" in failure
+    assert entries == previous_logs
 
 
 @pytest.mark.asyncio
