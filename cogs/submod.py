@@ -1179,8 +1179,8 @@ class Submod(commands.Cog):
 
 
 async def setup(bot):
-    # A running bot can still have the helper module from before the shared ban flow.
-    if not hasattr(hf, 'ban_hacked_account'):
+    # A running bot can still have the helper module from before automated-only timeout cleanup.
+    if not hasattr(hf, 'is_automated_timeout_log'):
         importlib.reload(hf)
         hf.setup(bot=bot, loop=asyncio.get_running_loop())
     await bot.add_cog(Submod(bot))

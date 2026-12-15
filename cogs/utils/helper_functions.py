@@ -452,13 +452,26 @@ def format_interval(interval: Union[timedelta, int, float], show_minutes=True,
         return f"0{unit}"
 
 
+def is_automated_timeout_log(record: dict) -> bool:
+    kind = record.get('type')
+    if kind == 'AutoMod Timeout':
+        return True
+    if kind != 'Mute':
+        return False
+    # Legacy antispam mutes used Rai as the author and had no incident ID.
+    return bool(record.get('antispam_incident_id')) or (
+        record.get('author_id') == here.bot.user.id
+        and (record.get('reason') or '').startswith('Antispam:')
+    )
+
+
 def _append_modlog_entry(member_modlog: list[dict], entry: dict, *,
                          replaced_timeouts: tuple[dict, ...] = (), incident_id: str | None = None) -> None:
     if entry['type'] == 'Ban' and (replaced_timeouts or incident_id):
         replaced_ids = {id(record) for record in replaced_timeouts}
         member_modlog[:] = [
             record for record in member_modlog
-            if record.get('type') not in TIMEOUT_MODLOG_TYPES or not (
+            if not is_automated_timeout_log(record) or not (
                 id(record) in replaced_ids or (incident_id and record.get('antispam_incident_id') == incident_id)
             )
         ]

@@ -161,16 +161,24 @@ async def test_bulk_bans_keep_existing_ui(ban_case, logging_enabled):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('timeout_type', ['Mute', 'Timeout', 'AutoMod Timeout'])
-async def test_successful_ban_removes_only_the_matching_active_timeout(ban_case, timeout_type):
+@pytest.mark.parametrize('timeout_type,automated', [
+    ('Mute', True), ('Mute', False), ('Timeout', False), ('AutoMod Timeout', True),
+])
+async def test_successful_ban_removes_only_matching_automated_timeouts(ban_case, timeout_type, automated):
     case = ban_case()
     target = case.targets[0]
     started = discord.utils.utcnow().replace(second=0, microsecond=0) - timedelta(minutes=10)
     target.timed_out_until = started + timedelta(hours=1, seconds=10)
     current = {
         'type': timeout_type, 'reason': 'Original ban reason', 'length': '1h',
-        'date': started.strftime('%Y/%m/%d %H:%M UTC'),
+        'date': started.strftime('%Y/%m/%d %H:%M UTC'), 'author_id': case.ctx.author.id,
     }
+    if timeout_type == 'Mute' and automated:
+        current.update(antispam_incident_id='555555555555555555', author_id=case.bot.user.id)
+    if timeout_type == 'AutoMod Timeout':
+        current['author_id'] = None
+    if timeout_type == 'Timeout':
+        current['author_id'] = case.bot.user.id  # The native timeout logger uses its own message as context.
     older = current | {'date': (started - timedelta(days=1)).strftime('%Y/%m/%d %H:%M UTC')}
     unrelated = older | {'reason': 'An unrelated incident'}
     warning = {'type': 'Warning'}
@@ -181,7 +189,7 @@ async def test_successful_ban_removes_only_the_matching_active_timeout(ban_case,
 
     await run_ban(case)
 
-    assert entries[:-1] == [older, warning, unrelated]
+    assert entries[:-1] == ([older, warning, unrelated] if automated else [older, warning, unrelated, current])
     assert entries[-1]['type'] == 'Ban'
     assert guild_modlog['other_member'] == [{'type': 'Mute'}]
 

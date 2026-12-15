@@ -16,7 +16,7 @@ async def test_submod_reload_refreshes_a_stale_ban_helper(monkeypatch):
     bot = make_bot(add_cog=AsyncMock())
     reload_module = Mock()
     setup_helpers = Mock()
-    monkeypatch.delattr(submod.hf, 'ban_hacked_account')
+    monkeypatch.delattr(submod.hf, 'is_automated_timeout_log')
     monkeypatch.setattr(submod.importlib, 'reload', reload_module)
     monkeypatch.setattr(submod.hf, 'setup', setup_helpers)
 
@@ -60,10 +60,19 @@ def banh_case(monkeypatch):
 
 
 def give_active_timeout(case):
-    expires_at = discord.utils.utcnow() + timedelta(minutes=30)
+    started_at = discord.utils.utcnow().replace(second=0, microsecond=0) - timedelta(minutes=30)
+    expires_at = started_at + timedelta(hours=1)
     case.target.timed_out_until = expires_at
-    active = {'type': 'Mute', 'reason': 'Repeated spam', 'antispam_timeout_until': expires_at.isoformat()}
-    older = active | {'antispam_timeout_until': (expires_at - timedelta(days=1)).isoformat()}
+    active = {
+        'type': 'Mute', 'reason': 'Antispam: Repeated spam', 'length': '1h',
+        'date': started_at.strftime('%Y/%m/%d %H:%M UTC'), 'author_id': case.ctx.bot.user.id,
+        'antispam_incident_id': '555555555555555555', 'antispam_timeout_until': expires_at.isoformat(),
+    }
+    older = active | {
+        'date': (started_at - timedelta(days=1)).strftime('%Y/%m/%d %H:%M UTC'),
+        'antispam_incident_id': '444444444444444444',
+        'antispam_timeout_until': (expires_at - timedelta(days=1)).isoformat(),
+    }
     entries = [older, active]
     case.ctx.bot.db['modlog'][str(case.guild.id)] = {str(case.target.id): entries}
     return expires_at, entries
@@ -120,20 +129,29 @@ async def test_prefix_banh_as_a_reply_removes_only_the_linked_timeout(banh_case)
     case.ctx.message.reference = SimpleNamespace(message_id=555555555555555555)
     linked = {'type': 'Mute', 'antispam_incident_id': '555555555555555555', 'reason': 'Repeated spam'}
     unrelated = linked | {'antispam_incident_id': '444444444444444444'}
-    records = [unrelated, linked]
+    manual = {
+        'type': 'Mute', 'reason': 'Final warning', 'author_id': case.ctx.author.id,
+        'jump_url': 'https://discord.com/channels/111/222/555555555555555555',
+    }
+    records = [unrelated, linked, manual]
     case.ctx.bot.db['modlog'][str(case.guild.id)] = {str(case.target.id): records}
 
     await case.cog.prefix_cmd_banh.callback(case.cog, case.ctx, args_in=case.target.mention)
 
-    assert records[0] is unrelated
-    assert [entry['type'] for entry in records] == ['Mute', 'Ban']
+    assert records[:-1] == [unrelated, manual]
+    assert records[-1]['type'] == 'Ban'
 
 
 @pytest.mark.asyncio
-async def test_banh_clears_the_active_timeout_before_banning_and_keeps_older_history(banh_case):
+@pytest.mark.parametrize('source', ['antispam', 'legacy antispam', 'moderator'])
+async def test_banh_clears_the_active_timeout_and_preserves_manual_history(banh_case, source):
     case = banh_case()
     _, entries = give_active_timeout(case)
-    older = entries[0]
+    older, active = entries
+    if source != 'antispam':
+        del active['antispam_incident_id'], active['antispam_timeout_until']
+    if source == 'moderator':
+        active.update(author_id=case.ctx.author.id, reason='Final warning')
 
     async def ban(*args, **kwargs):
         assert case.target.timed_out_until is None
@@ -144,8 +162,8 @@ async def test_banh_clears_the_active_timeout_before_banning_and_keeps_older_his
 
     case.target.edit.assert_awaited_once()
     assert case.target.edit.await_args.kwargs['timed_out_until'] is None
-    assert entries[0] is older
-    assert [entry['type'] for entry in entries] == ['Mute', 'Ban']
+    assert entries[:-1] == ([older, active] if source == 'moderator' else [older])
+    assert entries[-1]['type'] == 'Ban'
 
 
 @pytest.mark.asyncio
