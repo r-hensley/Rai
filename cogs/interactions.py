@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import inspect
 import logging
 import os
@@ -15,9 +16,7 @@ from discord import app_commands, ui
 from cogs.utils.BotUtils import bot_utils as utils
 from .utils import helper_functions as hf
 from .utils import ciri
-from .utils.active_staff import (
-    STAFF_ALERT_CHANNEL_ID, ActiveStaffReview, is_active_staff_ping, reported_message, resolve_staff_ping,
-)
+from .utils import active_staff
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BANS_CHANNEL_ID = 329576845949534208
@@ -245,7 +244,7 @@ class Interactions(commands.Cog):
         regex_result: List[str] = re.findall(r'<?@?!?(\d{17,22})>?', users)
 
         slash = isinstance(ctx, discord.Interaction)
-        active_staff_ping = not slash and is_active_staff_ping(ctx.message)
+        active_staff_ping = not slash and active_staff.is_active_staff_ping(ctx.message)
 
         channel = ctx.channel
         if active_staff_ping:
@@ -259,7 +258,7 @@ class Interactions(commands.Cog):
         # If it's a message with a staff ping, try to find if the user responded to a message in the report
         ref_msg = None
         if active_staff_ping:
-            ref_msg = await reported_message(ctx.message)
+            ref_msg = await active_staff.reported_message(ctx.message)
         elif not slash and ctx.message.reference:
             ref_msg = ctx.message.reference.cached_message
         if ref_msg:
@@ -446,14 +445,14 @@ class Interactions(commands.Cog):
 
         async def solved_button_callback(button_interaction: discord.Interaction):
             await button_interaction.response.defer()
-            await resolve_staff_ping(msg, button_interaction.user)
+            await active_staff.resolve_staff_ping(msg, button_interaction.user)
 
         button_solved.callback = solved_button_callback
 
         guild_id = str(ctx.guild.id)
 
         if active_staff_ping:
-            mod_channel = ctx.guild.get_channel_or_thread(STAFF_ALERT_CHANNEL_ID)
+            mod_channel = ctx.guild.get_channel_or_thread(active_staff.STAFF_ALERT_CHANNEL_ID)
         else:
             # Prefer the staff ping channel, then the existing moderation channel fallbacks.
             mod_channel = None
@@ -505,7 +504,7 @@ class Interactions(commands.Cog):
                 logging.exception("Could not deliver Active Staff alert for ping %s", ctx.message.id)
 
         if active_staff_ping and ref_msg and not ref_msg.author.bot and not ref_msg.webhook_id:
-            review = ActiveStaffReview(self.bot, ctx.message, ref_msg, msg)
+            review = active_staff.ActiveStaffReview(self.bot, ctx.message, ref_msg, msg)
             try:
                 review.message = await utils.safe_reply(
                     ctx.message, embed=review.embed, view=review, allowed_mentions=discord.AllowedMentions.none(),
@@ -1417,4 +1416,5 @@ class Interactions(commands.Cog):
 
 
 async def setup(bot):
+    importlib.reload(active_staff)
     await bot.add_cog(Interactions(bot))

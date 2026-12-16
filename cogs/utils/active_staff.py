@@ -157,7 +157,8 @@ class ActiveStaffReview(utils.RaiView):
                 ctx = await self.bot.get_context(self.ping)
                 ctx.author = moderator
                 audit_reason = f"*by* {moderator.mention} ({moderator.name})\n**Reason:** {reason}"
-                await guild.ban(member or self.target, reason=audit_reason, delete_message_seconds=0)
+                await guild.ban(member or self.target, reason=audit_reason,
+                                delete_message_seconds=24 * 60 * 60)
             except discord.HTTPException:
                 logger.warning("Could not ban member %s for Active Staff ping %s", self.target.id, self.ping.id, exc_info=True)
                 await interaction.edit_original_response(content="Discord couldn't complete the ban. The report is still open.")
@@ -203,7 +204,10 @@ class ActiveStaffBanReason(utils.RaiModal, title="Ban User"):
         self.reason = discord.ui.TextInput(
             style=discord.TextStyle.paragraph, required=True, default=DEFAULT_BAN_REASON, max_length=400,
         )
-        self.add_item(discord.ui.Label(text="Ban reason", component=self.reason))
+        self.add_item(discord.ui.Label(
+            text="Ban reason", description="Deletes the user's messages from the last 24 hours.",
+            component=self.reason,
+        ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await self.review.submit_ban(interaction, self.reason.value.strip())

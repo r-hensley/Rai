@@ -111,7 +111,7 @@ async def test_ban_uses_reply_author_and_resolves_exact_staff_alert(incident, ca
 
     incident.guild.ban.assert_awaited_once_with(
         incident.target, reason=f"*by* {incident.moderator.mention} ({incident.moderator.name})\n"
-        "**Reason:** Repeated harassment.", delete_message_seconds=0,
+        "**Reason:** Repeated harassment.", delete_message_seconds=86400,
     )
     modlog, = incident.bot.db["modlog"][str(incident.guild.id)][str(incident.target.id)]
     assert modlog["author_id"] == incident.moderator.id
