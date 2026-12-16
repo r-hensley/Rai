@@ -2036,6 +2036,7 @@ class Logger(commands.Cog):
             emb.set_footer(text=f"Muted by {author.name} ({author.id})")
             emb.title = "Timeout"
             modlog_channel = self.bot.get_channel(self.bot.db['modlog'][str(guild.id)]['channel'])
+            ctx = None
             if modlog_channel:
                 if guild.id == SPAN_SERV_ID:
                     incidents_channel = guild.get_channel(808077477703712788)
@@ -2045,11 +2046,10 @@ class Logger(commands.Cog):
                     notif_msg = await utils.safe_send(modlog_channel, str(after.id), embed=emb)
                     ctx = await self.bot.get_context(notif_msg)
 
-                hf.add_to_modlog(ctx, after, 'Timeout', reason,
-                                 False, timeout_length_str)
-            else:
-                hf.add_to_modlog(None, [after, after.guild], 'Timeout', reason,
-                                 False, timeout_length_str)
+            modlog = hf.add_to_modlog(ctx, after if ctx else [after, guild], 'Timeout', reason,
+                                     False, timeout_length_str)
+            if modlog is not None:
+                modlog[str(after.id)][-1].update(author_id=author.id, author_is_bot=author.bot)
 
             # Send a follow-up notification when the timeout came from session staff,
             # but skip it for staff who already have one of the higher moderation roles.
@@ -2257,9 +2257,10 @@ class Logger(commands.Cog):
                        icon_url=member.display_avatar.replace(static_format="png").url)
         
         # if the ban event has already been added to the modlog, don't do it here again
+        member_modlog = self.bot.db['modlog'].get(str(guild.id), {}).get(str(member.id), [])
         already_added = False
         try:
-            last_modlog = self.bot.db['modlog'][str(guild.id)][str(member.id)][-1]
+            last_modlog = member_modlog[-1]
             time = (datetime.strptime(last_modlog['date'], "%Y/%m/%d %H:%M UTC").
                     replace(tzinfo=timezone.utc))
             num_sec_ago = (discord.utils.utcnow() - time).total_seconds()
@@ -2267,12 +2268,18 @@ class Logger(commands.Cog):
                 already_added = True
             if last_modlog['length'] and last_modlog['type'] == 'Ban':
                 emb.add_field(name="Temporary ban length", value=last_modlog['length'])
-        except KeyError:
+        except (IndexError, KeyError):
             pass
 
         # if you used the Rai command,
         # then this should've already been run in that command with more info
         if not already_added:
+            expires_at = getattr(member, 'timed_out_until', None)
+            if (by is not None and by.id != self.bot.user.id
+                    and expires_at is not None and expires_at > ban_entry.created_at):
+                active_timeout = hf._find_active_timeout_entry(member_modlog, expires_at)
+                if active_timeout is not None:
+                    member_modlog[:] = [record for record in member_modlog if record is not active_timeout]
             if guild.id == JP_SERV_ID and getattr(ban_entry, "user_id", None) == ciri.CIRI_ID:
                 ciri.record_audit_action(ban_entry, "Ban", reason)
             else:

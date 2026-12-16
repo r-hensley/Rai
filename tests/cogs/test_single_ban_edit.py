@@ -161,6 +161,41 @@ async def test_bulk_bans_keep_existing_ui(ban_case, logging_enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('source,still_active', [('Anvil', True), ('Anvil', False), ('Rai', True)])
+async def test_external_ban_cleans_up_only_the_active_timeout(ban_case, monkeypatch, source, still_active):
+    case = ban_case(logging_enabled=False)
+    del case.logger.make_ban_embed
+    target = case.targets[0]
+    now = discord.utils.utcnow().replace(second=15, microsecond=0)
+    elapsed = timedelta(minutes=3) if still_active else timedelta(days=8)
+    started = now.replace(second=0) - elapsed
+    target.timed_out_until = started + timedelta(days=7, seconds=10)
+    target.created_at = now - timedelta(days=100)
+    target.display_avatar = Mock()
+    current = {
+        'type': 'Timeout', 'reason': 'Potential Scam Detected', 'length': '7d',
+        'date': started.strftime('%Y/%m/%d %H:%M UTC'), 'author_id': case.bot.user.id,
+    }
+    older = {'type': 'Mute', 'reason': 'Final warning', 'date': '2026/01/01 00:00 UTC', 'length': '1h'}
+    entries = [older, current]
+    case.bot.db['modlog'][str(case.guild.id)][str(target.id)] = entries
+    actor = make_member(name='Anvil', bot=True) if source == 'Anvil' else case.bot.user
+
+    async def ban_audit_log(**_kwargs):
+        yield SimpleNamespace(action=discord.AuditLogAction.ban, target=target, user=actor,
+                              reason='Possible scam', created_at=now)
+
+    case.guild.audit_logs = ban_audit_log
+    monkeypatch.setattr(hf, 'sleep', AsyncMock())
+    monkeypatch.setattr(hf, 'count_messages', lambda *_: 0)
+
+    await case.logger.on_member_ban(case.guild, target)
+
+    assert entries[:-1] == ([older] if source == 'Anvil' and still_active else [older, current])
+    assert entries[-1]['type'] == 'Ban'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('timeout_type,automated', [
     ('Mute', True), ('Mute', False), ('Timeout', False), ('AutoMod Timeout', True),
 ])

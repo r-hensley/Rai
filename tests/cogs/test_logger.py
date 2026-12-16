@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from cogs.logger import Logger, _audit_entry_starts_active_timeout
+from cogs.logger import Logger, SPAN_SERV_ID, _audit_entry_starts_active_timeout
 from web_admin.public import add_copy_ids_link
-from tests.discord_fakes import discord_not_found, make_bot, make_channel, make_guild, make_message, make_thread
+from tests.discord_fakes import discord_not_found, make_bot, make_channel, make_guild, make_member, make_message, make_thread
 
 
 class _GuardedQueue:
@@ -151,6 +151,44 @@ class TestLogger(unittest.IsolatedAsyncioTestCase):
         entry = SimpleNamespace(before=SimpleNamespace(), after=SimpleNamespace())
 
         self.assertFalse(_audit_entry_starts_active_timeout(entry, now))
+
+    async def test_timeout_modlog_records_the_audit_author(self):
+        guild = make_guild(guild_id=SPAN_SERV_ID)
+        channel = make_channel(channel_id=808077477703712788, guild=guild)
+        bot = make_bot(guilds=[guild])
+        guild.me = bot.user
+        guild.me.guild_permissions = discord.Permissions(view_audit_log=True)
+        notification = make_message(channel=channel, author=bot.user)
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(
+            guild=guild, author=bot.user, message=notification,
+        ))
+        logger = Logger.__new__(Logger)
+        logger.bot = bot
+        before = make_member(guild=guild, timed_out_until=None, is_timed_out=lambda: False)
+        after = SimpleNamespace(**(vars(before) | {
+            'timed_out_until': discord.utils.utcnow() + timedelta(days=7), 'is_timed_out': lambda: True,
+        }))
+        for with_channel in (True, False):
+            for is_bot in (True, False):
+                with self.subTest(with_channel=with_channel, is_bot=is_bot):
+                    author = make_member(member_id=1458393986271281305, bot=is_bot)
+                    guild_config = {'channel': channel.id if with_channel else None}
+                    bot.db = {'modlog': {str(guild.id): guild_config}, 'nicknames': {}}
+
+                    async def audit_logs(**_kwargs):
+                        yield SimpleNamespace(target=before, user=author, reason='Potential Scam Detected',
+                                              before=before, after=after)
+
+                    guild.audit_logs = audit_logs
+                    with patch('cogs.logger.hf.here.bot', bot), patch(
+                        'cogs.logger.utils.safe_send', AsyncMock(return_value=notification),
+                    ):
+                        await logger.on_member_update(before, after)
+
+                    record, = guild_config[str(after.id)]
+                    self.assertEqual(record['author_id'], author.id)
+                    self.assertIs(record['author_is_bot'], is_bot)
+                    self.assertEqual(record['jump_url'], notification.jump_url if with_channel else None)
 
     def test_voice_log_copy_link_carries_roster_and_preserves_overflow_fallback(self):
         guild_id = "100000000000000099"
