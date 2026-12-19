@@ -713,7 +713,8 @@ async def auto_ban(
         'Ban',
         modlog_reason,
         silent,
-        None
+        None,
+        jump_url=evidence_msg.jump_url if evidence_msg else None,
     )
 
     if length:

@@ -1534,6 +1534,7 @@ class Logger(commands.Cog):
                 history += f"　　　__Reason__: {message.embeds[0].description.split('__Reason__: ')[1]}\n\n"
 
             description = f"{summary}\n\n{history}"
+            alert = None  # the alert this server's modlog entry links to
 
             if str(member.guild.id) in self.bot.db['bansub']['guild_to_role']:
                 if not config:
@@ -1571,7 +1572,7 @@ class Logger(commands.Cog):
                             card.add_item(discord.ui.TextDisplay(footer))
                         view = discord.ui.LayoutView()
                         view.add_item(card)
-                        await channel.send(
+                        return await channel.send(
                             view=view,
                             allowed_mentions=discord.AllowedMentions(
                                 users=[discord.Object(id=user_id) for user_id in user_ids],
@@ -1586,13 +1587,15 @@ class Logger(commands.Cog):
                         mod_channel = self.bot.get_channel(self.bot.db['mod_channel'][str(member.guild.id)])
                         if mod_channel:
                             try:
-                                await send_alert(mod_channel, ping_subscribers=True,
-                                                 ping_here=persistent_embeds.ban_here_enabled(self.bot, member.guild.id))
+                                alert = await send_alert(
+                                    mod_channel, ping_subscribers=True,
+                                    ping_here=persistent_embeds.ban_here_enabled(self.bot, member.guild.id))
                                 sent_to_mod_channel = True
                             except (discord.Forbidden, discord.HTTPException):
                                 pass
 
-                    await send_alert(bans_channel, ping_subscribers=not sent_to_mod_channel)
+                    mod_server_alert = await send_alert(bans_channel, ping_subscribers=not sent_to_mod_channel)
+                    alert = alert or mod_server_alert
 
             # check if this modlog entry doesn't already exist in the user's modlog
             # only do hf.add_to_modlog if it wasn't already there with that emb.description
@@ -1601,7 +1604,8 @@ class Logger(commands.Cog):
                 for entry in this_user_modlog:
                     if entry[1].partition("\n-# [Subscribe or unsubscribe from these pings]")[0] == description:
                         return
-            hf.add_to_modlog(None, [member, member.guild], 'Log', description, False, None)
+            hf.add_to_modlog(None, [member, member.guild], 'Log', description, False, None,
+                             jump_url=alert.jump_url if alert else None)
 
     # ############### leaves #####################
 
@@ -1727,12 +1731,15 @@ class Logger(commands.Cog):
             if guild_config['enable']:
                 channel = self.bot.get_channel(guild_config["channel"])
                 try:
-                    emb = await self.make_kick_embed(member)
+                    kick_log = await self.make_kick_embed(member)
                 except discord.Forbidden:
                     await self.module_disable_notification(member.guild, guild_config, 'member kick')
                     return
-                if emb:
-                    await utils.safe_send(channel, embed=emb)
+                if kick_log:
+                    emb, modlog_entry = kick_log
+                    log_msg = await utils.safe_send(channel, embed=emb)
+                    if modlog_entry and log_msg:
+                        modlog_entry['jump_url'] = log_msg.jump_url
 
     # ############### nicknames/usernames #####################
 
@@ -2273,6 +2280,7 @@ class Logger(commands.Cog):
 
         # if you used the Rai command,
         # then this should've already been run in that command with more info
+        modlog_entry = None
         if not already_added:
             expires_at = getattr(member, 'timed_out_until', None)
             if (by is not None and by.id != self.bot.user.id
@@ -2284,6 +2292,9 @@ class Logger(commands.Cog):
                 ciri.record_audit_action(ban_entry, "Ban", reason)
             else:
                 hf.add_to_modlog(None, [member, guild], 'Ban', reason, False, None)
+            # The caller links this entry to the ban log message once it is sent.
+            member_entries = self.bot.db['modlog'].get(str(guild.id), {}).get(str(member.id))
+            modlog_entry = member_entries[-1] if member_entries else None
 
         ban_emb = emb  # saving for later
 
@@ -2367,7 +2378,7 @@ class Logger(commands.Cog):
 
         # #################### END OF CROSSPOSTING EMBED #######################
 
-        return ban_emb, crosspost_emb
+        return ban_emb, crosspost_emb, modlog_entry
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild, member):
@@ -2386,7 +2397,7 @@ class Logger(commands.Cog):
         guild_config = self.bot.db['bans'].get(guild_id)
         if guild_config is not None or guild.id == JP_SERV_ID:
             try:
-                ban_emb, crosspost_emb = await self.make_ban_embed(guild, member)
+                ban_emb, crosspost_emb, modlog_entry = await self.make_ban_embed(guild, member)
             except discord.Forbidden:
                 if guild_config is not None:
                     await self.module_disable_notification(guild, guild_config, 'bans')
@@ -2403,7 +2414,9 @@ class Logger(commands.Cog):
                             channel, member.id, embed=edit_state.base_embed, view=edit_view,
                         )
                 else:
-                    await utils.safe_send(channel, member.id, embed=ban_emb)
+                    log_msg = await utils.safe_send(channel, member.id, embed=ban_emb)
+                    if modlog_entry and log_msg:
+                        modlog_entry['jump_url'] = log_msg.jump_url
 
             if 'crosspost' in guild_config and member.id not in self.bot.db['bansub']['ignore']:
                 # ⁣ is a flag to *skip* crossposting
@@ -2548,8 +2561,10 @@ class Logger(commands.Cog):
             reason = "(no reason given)"
 
         if emb:
+            modlog_entry = None
             if member.guild.id != JP_SERV_ID or kick_entry.user_id != ciri.CIRI_ID:
-                hf.add_to_modlog(None, [member, member.guild], 'Kick', reason, False, None)
+                config = hf.add_to_modlog(None, [member, member.guild], 'Kick', reason, False, None)
+                modlog_entry = config[str(member.id)][-1] if config else None
             emb = discord.Embed(
                 description=f'❌ **{str(member)}** was `kicked` ({member.id})\n\n'
                             f'*by* {kick_entry.user.mention}\n**Reason**: {reason}',
@@ -2558,7 +2573,7 @@ class Logger(commands.Cog):
             )
             emb.set_footer(text='User Kicked',
                            icon_url=member.display_avatar.replace(static_format="png").url)
-            return emb
+            return emb, modlog_entry
     
     # ############### channel modifications logging #####################
 

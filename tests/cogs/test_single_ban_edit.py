@@ -42,7 +42,7 @@ def ban_case(monkeypatch):
         log_cog = logger.Logger.__new__(logger.Logger)
         log_cog.bot = bot
         log_cog.make_ban_embed = AsyncMock(return_value=(
-            discord.Embed(description='Original ban summary'), discord.Embed(),
+            discord.Embed(description='Original ban summary'), discord.Embed(), None,
         ))
         sends, events = [], []
 
@@ -158,6 +158,31 @@ async def test_bulk_bans_keep_existing_ui(ban_case, logging_enabled):
     assert all(item.message.view is None for item in case.sends)
     assert not getattr(case.bot, 'pending_ban_edits', {})
     assert case.guild.ban.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_external_ban_modlog_entry_links_to_ban_log(ban_case, monkeypatch):
+    case = ban_case(logging_enabled=True)
+    del case.logger.make_ban_embed
+    target = case.targets[0]
+    target.display_avatar = Mock()
+    target.created_at = discord.utils.utcnow() - timedelta(days=100)
+    actor = make_member(name='Anvil', bot=True)
+
+    async def ban_audit_log(**_kwargs):
+        yield SimpleNamespace(action=discord.AuditLogAction.ban, target=target, user=actor,
+                              reason='Possible scam', created_at=discord.utils.utcnow())
+
+    case.guild.audit_logs = ban_audit_log
+    monkeypatch.setattr(hf, 'sleep', AsyncMock())
+    monkeypatch.setattr(hf, 'count_messages', lambda *_: 0)
+
+    await case.logger.on_member_ban(case.guild, target)
+
+    entry = case.bot.db['modlog'][str(case.guild.id)][str(target.id)][-1]
+    ban_log = case.sends[-1]
+    assert ban_log.destination is case.summary_channel
+    assert entry['type'] == 'Ban' and entry['jump_url'] is ban_log.message.jump_url
 
 
 @pytest.mark.asyncio
