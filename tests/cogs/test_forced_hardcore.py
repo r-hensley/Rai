@@ -413,7 +413,14 @@ async def test_hardcore_dm_explains_forced_channel_or_role(forced):
 
     sent = msg.author.send.await_args.args[0]
     assert len(sent) <= 2000
-    assert "<#123>" in sent and "English" in sent and "inglés" in sent
-    assert ("forced hardcore" in sent and "Hardcore forzado" in sent) == forced
-    assert ("because you have the Hardcore role" in sent) != forced
-    assert ("porque tienes el rol de Hardcore" in sent) != forced
+    if forced:
+        assert "Your messages in <#123> must be in English." in sent
+        assert "Tus mensajes en <#123> deben estar en inglés." in sent
+        assert "hardcore" not in sent.lower()
+        assert "`;hc`" not in sent
+    else:
+        assert "Because you have the Hardcore role, I deleted your message in <#123>." in sent
+        assert "Como tienes el rol de Hardcore, borré tu mensaje en <#123>." in sent
+        assert "You must write in English." in sent
+        assert "Debes escribir en inglés." in sent
+        assert sent.count("`;hc`") == 2

@@ -152,18 +152,16 @@ def hardcore_deletion_notification(channel_mention: str, required_lang: str, for
     english, spanish = HARDCORE_LANGUAGE_NAMES[required_lang]
     if forced:
         return (
-            f"Hardcore deleted a long message in {channel_mention}. That channel has forced hardcore: "
-            f"messages must be in {english}, whether or not you have the Hardcore role, "
-            f"so `;hc` won't change this.\n"
-            f"Hardcore borró un mensaje largo en {channel_mention}. Ese canal tiene Hardcore forzado: "
-            f"los mensajes deben estar en {spanish}, tengas o no el rol de Hardcore, "
-            f"así que `;hc` no cambia esto."
+            f"I deleted your message. Your messages in {channel_mention} must be in {english}.\n"
+            f"Borré tu mensaje. Tus mensajes en {channel_mention} deben estar en {spanish}."
         )
     return (
-        f"Hardcore deleted a long message in {channel_mention} because you have the Hardcore role "
-        f"and it was not in {english}. You can remove the role with `;hc`.\n"
-        f"Hardcore borró un mensaje largo en {channel_mention} porque tienes el rol de Hardcore "
-        f"y no estaba en {spanish}. Puedes quitarte el rol con `;hc`."
+        f"Because you have the Hardcore role, I deleted your message in {channel_mention}. "
+        f"You must write in {english}. "
+        "Use `;hc` to remove the role.\n"
+        f"Como tienes el rol de Hardcore, borré tu mensaje en {channel_mention}. "
+        f"Debes escribir en {spanish}. "
+        "Usa `;hc` para quitarte el rol."
     )
 
 
