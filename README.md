@@ -42,13 +42,17 @@ Rai's Python environment:
 ```bash
 python3 -m cogs.utils.BotUtils.bot_control --socket .control/control.sock status
 python3 -m cogs.utils.BotUtils.bot_control --socket .control/control.sock reload logger web_admin
+python3 -m cogs.utils.BotUtils.bot_control --socket .control/control.sock reload hf
 ```
 
-`load` and `unload` take the same short cog names. The socket accepts only
-Rai's configured cogs. `;reload hf`, `;reload utils`, and `;reload database`
-remain available through the Discord owner command. After a forced stop, remove
-a stale socket file only after confirming Rai has stopped. A graceful stop
-removes the socket automatically.
+`load` and `unload` take the same short cog names. The `hf` target is available
+for `reload` after Rai starts with this version. It refreshes `helper_functions`
+and reloads the cogs that use its profiling decorators, just like `;reload hf`.
+If a deployment also changes other cogs, put `hf` first, for example
+`reload hf events message`. `;reload utils` and `;reload database` remain
+available through the Discord owner command. After a forced stop, remove a stale
+socket file only after confirming Rai has stopped. A graceful stop removes the
+socket automatically.
 
 # Commands
 

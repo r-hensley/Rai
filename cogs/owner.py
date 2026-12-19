@@ -419,6 +419,23 @@ class Owner(commands.Cog):
         async with revisions.loading() if revisions else nullcontext():
             return importlib.reload(module)
 
+    async def reload_helper_functions(self):
+        await self._reload_support_module(hf)
+        hf.setup(bot=self.bot, loop=asyncio.get_running_loop())
+
+        decorators = getattr(self.bot, "profiling_decorators", set())
+        results = []
+        self.bot.profiling_decorators = set()
+        for cog in sorted(decorators & self.bot.extensions.keys()):
+            try:
+                await self.bot.reload_extension(cog)
+            except Exception as error:
+                self.bot.profiling_decorators.add(cog)
+                results.append((cog, error))
+            else:
+                results.append((cog, None))
+        return results
+
     @commands.command(hidden=True)
     async def reload(self, ctx, *, cogs: str):
         try:
@@ -434,28 +451,17 @@ class Owner(commands.Cog):
                 await self._reload_support_module(sys.modules['cogs.database'])
             elif cog in ['hf', 'helper_function']:
                 try:
-                    await self._reload_support_module(
-                        sys.modules['cogs.utils.helper_functions'])
+                    results = await self.reload_helper_functions()
                 except Exception as e:
                     await self.reload_error(ctx, cog, e)
                 else:
-                    # this is to define here.bot in the hf file
-                    hf.setup(bot=self.bot, loop=asyncio.get_event_loop())
-                    if hasattr(self.bot, "profiling_decorators"):
-                        # looks like cogs.message, cogs.events, etc
-                        decorators = self.bot.profiling_decorators.copy()
-                        # reset set to allow potentially for removal of old ones
-                        self.bot.profiling_decorators = set()
-                        for decorator_cog in decorators:
-                            try:
-                                await self.bot.reload_extension(decorator_cog)
-                            except Exception as e:
-                                await self.reload_error(ctx, decorator_cog, e)
-                            else:
-                                await utils.safe_send(ctx,
-                                                      f'**`{decorator_cog}: SUCCESS`** (decorator follow-up)',
-                                                      delete_after=5.0)
-
+                    for decorator_cog, error in results:
+                        if error is None:
+                            await utils.safe_send(ctx,
+                                                  f'**`{decorator_cog}: SUCCESS`** (decorator follow-up)',
+                                                  delete_after=5.0)
+                        else:
+                            await self.reload_error(ctx, decorator_cog, error)
                     await self.reload_success(ctx, cog)
 
             elif cog == 'utils':

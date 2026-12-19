@@ -191,6 +191,18 @@ class Rai(Bot):
         )
         return await self.traceback_store.record_exception(error, origin, sample)
 
+    async def _reload_helper_functions(self):
+        owner = self.get_cog('Owner')
+        if owner is None:
+            raise RuntimeError('Load the owner cog before reloading helper_functions')
+        failures = []
+        for cog, error in await owner.reload_helper_functions():
+            if error is not None:
+                error.add_note(f'Decorator follow-up failed for {cog}')
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup('helper_functions decorator reload failed', failures)
+
     async def setup_hook(self):
         self.traceback_store = TracebackStore(os.path.join(dir_path, "tracebacks.db"))
         await asyncio.to_thread(self.traceback_store.initialize)
@@ -219,7 +231,7 @@ class Rai(Bot):
         if socket_path := os.getenv('RAI_CONTROL_SOCKET'):
             control = BotControl(self, socket_path, extensions={
                 name: f'cogs.{name}' for name in (*INITIAL_EXTENSIONS, 'background', 'modview')
-            })
+            }, reload_helpers={'hf': self._reload_helper_functions})
             try:
                 await control.start()
             except (OSError, ValueError, NotImplementedError):
