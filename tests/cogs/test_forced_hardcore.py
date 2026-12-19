@@ -335,7 +335,7 @@ async def test_spanish_hardcore_audit_through_message_listener(
     detector = Mock(return_value=prediction)
     monkeypatch.setattr(message_module.hf, "detect_language", detector)
     notify = AsyncMock()
-    monkeypatch.setattr(message_module.hf, "long_deleted_msg_notification", notify)
+    monkeypatch.setattr(message_module, "notify_hardcore_deletion", notify)
 
     if outcome == "delete_failed":
         with pytest.raises(discord.Forbidden):
@@ -348,6 +348,9 @@ async def test_spanish_hardcore_audit_through_message_listener(
     )
     assert raw.delete.await_count == int(expected_delete)
     assert notify.await_count == int(outcome == "deleted" or channel_id != TARGET_CHANNEL_ID)
+    if outcome == "deleted":
+        assert notify.await_args.args[0].id == raw.id
+        assert notify.await_args.kwargs == {"forced": mode == "forced", "required_lang": "es"}
     counts = list(audit.read("summary"))
     deletions = list(audit.read("deletions"))
     if outcome is None:
@@ -396,3 +399,21 @@ def test_audit_adds_author_columns_to_existing_database(tmp_path):
     rows = {row["message_id"]: row for row in audit.read("deletions")}
     assert (rows[1]["author_id"], rows[1]["channel_id"]) == (0, 0)
     assert (rows[2]["author_id"], rows[2]["channel_id"]) == (7, 9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [True, False])
+async def test_hardcore_dm_explains_forced_channel_or_role(forced):
+    msg = Mock()
+    msg.channel.mention = "<#123>"
+    msg.content = "x" * 3000
+    msg.author.send = AsyncMock()
+
+    await message_module.notify_hardcore_deletion(msg, forced=forced, required_lang="en")
+
+    sent = msg.author.send.await_args.args[0]
+    assert len(sent) <= 2000
+    assert "<#123>" in sent and "English" in sent and "inglés" in sent
+    assert ("forced hardcore" in sent and "Hardcore forzado" in sent) == forced
+    assert ("because you have the Hardcore role" in sent) != forced
+    assert ("porque tienes el rol de Hardcore" in sent) != forced

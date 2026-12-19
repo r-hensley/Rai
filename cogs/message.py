@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import logging
 import re
 import sqlite3
@@ -26,6 +27,10 @@ from .utils import helper_functions as hf
 from .utils import ciri
 from .utils.hardcore import SP_HARDCORE_ROLE_IDS, SP_NIGHTMARE_HARDCORE_ROLE_ID
 from .utils.hardcore_attribution import session_corpus
+from .utils import hardcore_audit as _hardcore_audit_module
+# Extension reloads leave support modules cached; refresh this one so the cog and its
+# audit classes always come from the same revision.
+importlib.reload(_hardcore_audit_module)
 from .utils.hardcore_audit import (
     AUDIT_PATH, DELETE_LOG_EXCLUDED_CHANNEL_IDS, HardcoreAudit, HardcoreEvaluation,
 )
@@ -137,6 +142,40 @@ def translate_text(text: str, target: str) -> str:
     if retried:
         logging.getLogger(__name__).warning("Google translation retry target=%s outcome=recovered", target)
     return translated
+
+
+HARDCORE_LANGUAGE_NAMES = {"en": ("English", "inglés"), "es": ("Spanish", "español")}
+
+
+def hardcore_deletion_notification(channel_mention: str, required_lang: str, forced: bool) -> str:
+    """Bilingual explanation of why Spanish-server hardcore deleted a message."""
+    english, spanish = HARDCORE_LANGUAGE_NAMES[required_lang]
+    if forced:
+        return (
+            f"Hardcore deleted a long message in {channel_mention}. That channel has forced hardcore: "
+            f"messages must be in {english}, whether or not you have the Hardcore role, "
+            f"so `;hc` won't change this.\n"
+            f"Hardcore borró un mensaje largo en {channel_mention}. Ese canal tiene Hardcore forzado: "
+            f"los mensajes deben estar en {spanish}, tengas o no el rol de Hardcore, "
+            f"así que `;hc` no cambia esto."
+        )
+    return (
+        f"Hardcore deleted a long message in {channel_mention} because you have the Hardcore role "
+        f"and it was not in {english}. You can remove the role with `;hc`.\n"
+        f"Hardcore borró un mensaje largo en {channel_mention} porque tienes el rol de Hardcore "
+        f"y no estaba en {spanish}. Puedes quitarte el rol con `;hc`."
+    )
+
+
+async def notify_hardcore_deletion(msg: discord.Message, *, forced: bool, required_lang: str):
+    """DM the author their deleted message along with why Hardcore removed it."""
+    notification = hardcore_deletion_notification(msg.channel.mention, required_lang, forced)
+    # Discord DMs are capped at 2000 characters, including the notification and code fence.
+    content = msg.content[:2000 - len(notification) - len("\n```\n```")]
+    try:
+        await msg.author.send(f"{notification}\n```{content}```")
+    except discord.Forbidden:
+        return
 
 
 def forced_hardcore_applies(msg: discord.Message, config: object) -> bool:
@@ -2250,7 +2289,8 @@ class Message(commands.Cog):
             raise
         await self._record_hardcore_outcome(msg, target, "deleted", detected=blocked)
         if len(msg.content) > 30:
-            await hf.long_deleted_msg_notification(msg)
+            forced = forced_hardcore_applies(msg, self.bot.db.get('forcehardcore', []))
+            await notify_hardcore_deletion(msg, forced=forced, required_lang=target)
 
     async def _record_hardcore_outcome(
         self, msg: hf.RaiMessage, target: str, outcome: str, *, detected: str | None = None,
