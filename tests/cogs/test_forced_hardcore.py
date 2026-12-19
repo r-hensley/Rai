@@ -187,6 +187,16 @@ async def test_spanish_standard_hardcore_still_respects_ignored_channels_and_cat
 
 
 @pytest.mark.asyncio
+async def test_spanish_hardcore_waits_for_onboarding_agreement(monkeypatch):
+    msg = make_hardcore_message(role_ids=[STANDARD_HARDCORE_ROLE_ID])
+    cog = make_message_cog(forcehardcore=[])
+    monkeypatch.setattr(message_module.hf, "detect_language", lambda _: "en")
+    cog.bot.db["hardcore"][str(SP_SERVER_ID)]["agreement_pending"] = {str(msg.author.id): {}}
+
+    assert await message_module.Message.lang_check(cog, msg) == (None, False)
+
+
+@pytest.mark.asyncio
 async def test_spanish_forced_rule_still_bypasses_missing_hardcore_config(monkeypatch):
     msg = make_hardcore_message(
         role_ids=[TARGET_ROLE_ID],

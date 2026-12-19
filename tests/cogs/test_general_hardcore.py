@@ -175,6 +175,8 @@ async def test_bare_hardcore_starts_without_a_stale_threshold(monkeypatch):
 
     author.add_roles.assert_awaited_once_with(standard_role)
     assert str(author.id) not in users
+    # Typing ;hc counts as agreeing, so the onboarding thread is skipped.
+    assert str(author.id) in cog.bot.db["hardcore"][str(SP_SERVER_ID)]["agreement_done"]
 
     author.roles.append(standard_role)
     await general_module.General.hardcore.callback(cog, ctx)

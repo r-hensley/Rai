@@ -1,5 +1,7 @@
+import contextlib
 import importlib
 import json
+import logging
 from datetime import timedelta
 import os
 import asyncio
@@ -11,7 +13,7 @@ from collections import Counter, defaultdict
 from dateparser import parse
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 from Levenshtein import distance as l_dist
 
@@ -170,6 +172,40 @@ class HardcoreConfirmView(discord.ui.View):
         self.stop()
 
 
+SP_GENERAL_CHANNEL_ID = 296491080881537024
+SP_BOT_CHANNEL_ID = 247135634265735168
+HARDCORE_AGREE_CUSTOM_ID = 'rai:hc:agree'
+HARDCORE_AGREEMENT_SECONDS = 48 * 60 * 60
+
+
+def hardcore_agreement_view():
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label='I agree / Acepto', style=discord.ButtonStyle.success,
+                                    custom_id=HARDCORE_AGREE_CUSTOM_ID))
+    # on_interaction handles this custom ID. Keep this view out of discord.py's per-message store.
+    view.stop()
+    return view
+
+
+HARDCORE_AGREEMENT_TEXT = (
+    "With the Hardcore role, I delete your messages that are not in the language you are learning. "
+    "It starts after you press **I agree**. If you do not press it within 48 hours, I will remove the role. "
+    "You can turn Hardcore off at any time with `;hc`.\n\n"
+    "Con el rol de Hardcore, borro tus mensajes que no están en el idioma que estás aprendiendo. "
+    "Empieza después de que pulses **Acepto**. Si no lo pulsas en 48 horas, te quitaré el rol. "
+    "Puedes desactivar Hardcore cuando quieras con `;hc`."
+)
+
+
+def hardcore_agreement_expired_text() -> str:
+    return (
+        "You did not press **I agree** in 48 hours, so I removed the Hardcore role. "
+        f"To get it again, choose it in Channels & Roles or type `;hc` in <#{SP_BOT_CHANNEL_ID}>.\n"
+        "No pulsaste **Acepto** en 48 horas, así que te quité el rol de Hardcore. "
+        f"Para tenerlo otra vez, elígelo en Canales y roles o escribe `;hc` en <#{SP_BOT_CHANNEL_ID}>."
+    )
+
+
 class General(commands.Cog):
     """My custom cog that does stuff!"""
 
@@ -177,6 +213,115 @@ class General(commands.Cog):
         self.bot = bot
         self.ignored_characters = []
         self.blacklist_lock = asyncio.Lock()
+        self.hardcore_agreement_lock = asyncio.Lock()
+
+    async def cog_load(self):
+        self.expire_hardcore_agreements.start()
+
+    async def cog_unload(self):
+        self.expire_hardcore_agreements.cancel()
+
+    def hardcore_agreement_config(self) -> dict:
+        return self.bot.db['hardcore'].setdefault(str(SP_SERVER_ID), {})
+
+    async def hardcore_agreement_thread(self, guild: discord.Guild) -> discord.Thread:
+        """Return the one private, locked thread in #general where new Hardcore members agree."""
+        config = self.hardcore_agreement_config()
+        thread = None
+        if thread_id := config.get('agreement_thread'):
+            try:
+                thread = guild.get_thread(thread_id) or await guild.fetch_channel(thread_id)
+            except discord.NotFound:
+                pass
+        if thread is None:
+            thread = await guild.get_channel(SP_GENERAL_CHANNEL_ID).create_thread(
+                name='Hardcore', type=discord.ChannelType.private_thread, invitable=False,
+                auto_archive_duration=10080)
+            config['agreement_thread'] = thread.id
+        if thread.archived or not thread.locked:
+            # Locking keeps the thread read-only for members. It auto-archives after a quiet week.
+            await thread.edit(archived=False, locked=True)
+        return thread
+
+    async def start_hardcore_agreement(self, member: discord.Member):
+        config = self.hardcore_agreement_config()
+        pending = config.setdefault('agreement_pending', {})
+        # Claim the entry before any await so a second role update can't open a duplicate.
+        pending[str(member.id)] = int(discord.utils.utcnow().timestamp()) + HARDCORE_AGREEMENT_SECONDS
+        try:
+            async with self.hardcore_agreement_lock:
+                thread = await self.hardcore_agreement_thread(member.guild)
+                await thread.add_user(member)
+                # Discord's "added to the thread" notices can't be deleted, so repost the explanation below them.
+                if message_id := config.get('agreement_message'):
+                    with contextlib.suppress(discord.NotFound):
+                        await thread.get_partial_message(message_id).delete()
+                message = await thread.send(HARDCORE_AGREEMENT_TEXT, view=hardcore_agreement_view())
+                config['agreement_message'] = message.id
+            # The ping only draws them to the thread, so it goes away again.
+            await thread.send(f"{member.mention} ⬆️", delete_after=60)
+        except BaseException:
+            # Without the thread they could never agree, so Hardcore keeps working as before.
+            pending.pop(str(member.id), None)
+            raise
+
+    async def finish_hardcore_agreement(self, guild: discord.Guild, user_id: int, *, agreed: bool):
+        """Record an agreement if given, and take the member out of the agreement thread."""
+        config = self.hardcore_agreement_config()
+        if agreed:
+            config.setdefault('agreement_done', {})[str(user_id)] = int(discord.utils.utcnow().timestamp())
+        if config.get('agreement_pending', {}).pop(str(user_id), None) is None:
+            return
+        thread = await self.hardcore_agreement_thread(guild)
+        with contextlib.suppress(discord.NotFound):
+            await thread.remove_user(discord.Object(user_id))
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if after.guild.id != SP_SERVER_ID or after.pending:
+            return
+        # Onboarding can add the role before rules screening ends, so count that as a new role.
+        had = not before.pending and any(role.id in SP_HARDCORE_ROLE_IDS for role in before.roles)
+        has = any(role.id in SP_HARDCORE_ROLE_IDS for role in after.roles)
+        config = self.hardcore_agreement_config()
+        user_id = str(after.id)
+        pending = user_id in config.get('agreement_pending', {})
+        if has and not had and not pending and user_id not in config.get('agreement_done', {}):
+            await self.start_hardcore_agreement(after)
+        elif not has and pending:
+            await self.finish_hardcore_agreement(after.guild, after.id, agreed=False)
+
+    async def hardcore_agree(self, interaction: discord.Interaction):
+        if str(interaction.user.id) not in self.hardcore_agreement_config().get('agreement_pending', {}):
+            await interaction.response.send_message("You don't need to press this.\nNo necesitas pulsar esto.",
+                                                    ephemeral=True)
+            return
+        await interaction.response.send_message("Hardcore is on now.\nHardcore ya está activado.", ephemeral=True)
+        await self.finish_hardcore_agreement(interaction.guild, interaction.user.id, agreed=True)
+
+    @tasks.loop(minutes=10)
+    async def expire_hardcore_agreements(self):
+        guild = self.bot.get_guild(SP_SERVER_ID)
+        if not guild:
+            return
+        now = discord.utils.utcnow().timestamp()
+        for user_id, expires in list(self.hardcore_agreement_config().get('agreement_pending', {}).items()):
+            if expires > now:
+                continue
+            try:
+                await self.finish_hardcore_agreement(guild, int(user_id), agreed=False)
+                member = guild.get_member(int(user_id))
+                if member is None:
+                    continue
+                await member.remove_roles(*[role for role in member.roles if role.id in SP_HARDCORE_ROLE_IDS])
+                try:
+                    await utils.safe_send(member, hardcore_agreement_expired_text())
+                except discord.Forbidden:
+                    await utils.safe_send(guild.get_channel(SP_BOT_CHANNEL_ID),
+                                          f"{member.mention} {hardcore_agreement_expired_text()}")
+            except discord.HTTPException:
+                # An unhandled error would stop this loop for everyone else.
+                logging.warning("Could not expire Hardcore agreement for %s", user_id, exc_info=True)
 
     @commands.command(hidden=True)
     @commands.bot_has_permissions(send_messages=True)
@@ -551,6 +696,7 @@ class General(commands.Cog):
 
         # User is trying to raise their current threshold / set a new threshold
         elif new_threshold:
+            await self.finish_hardcore_agreement(ctx.guild, ctx.author.id, agreed=True)
             users_config[str(ctx.author.id)] = {
                 'threshold': new_threshold,
                 'target_lang': target_lang
@@ -570,6 +716,7 @@ class General(commands.Cog):
 
         # User is just adding simple hardcore (no threshold): add the role simply
         else:
+            await self.finish_hardcore_agreement(ctx.guild, ctx.author.id, agreed=True)
             users_config.pop(str(ctx.author.id), None)
             await ctx.author.add_roles(role)
             await utils.safe_send(
@@ -1136,6 +1283,10 @@ class General(commands.Cog):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
+        if (interaction.type == discord.InteractionType.component
+                and (interaction.data or {}).get('custom_id') == HARDCORE_AGREE_CUSTOM_ID):
+            await self.hardcore_agree(interaction)
+            return
         if (interaction.type != discord.InteractionType.component
                 or interaction.channel_id not in (BLACKLIST_CHANNEL_ID, BANS_CHANNEL_ID)
                 or (interaction.data or {}).get('custom_id') != VOTE_CUSTOM_ID):

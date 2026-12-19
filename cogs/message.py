@@ -1403,6 +1403,10 @@ class Message(commands.Cog):
                     elif getattr(msg.channel.category, 'id', 0) in ignored_channels and not has_nightmare:
                         pass
 
+                    # Members who chose Hardcore in onboarding must agree in its thread first.
+                    elif str(msg.author.id) in hardcore_config.get('agreement_pending', {}):
+                        pass
+
                     # else, process hardcore roles
                     else:
                         all_roles = [msg.guild.get_role(role_id) for role_id in SP_HARDCORE_ROLE_IDS]
