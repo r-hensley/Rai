@@ -400,6 +400,7 @@ async def test_silent_ban_succeeds_and_releases_review_claim(monkeypatch):
         True,
         None,
         incident_id=case.incident_id,
+        jump_url=case.view.message.jump_url,
     )
     assert case.claim_key not in case.bot.antispam_review_claims
     assert all(item.disabled for item in case.view.children)

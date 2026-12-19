@@ -451,7 +451,8 @@ class ScamBanPromptView(utils.RaiView):
             )
             return
 
-        hf.add_to_modlog(None, [self.target, interaction.guild], 'Ban', reason, actual_silent, None)
+        hf.add_to_modlog(None, [self.target, interaction.guild], 'Ban', reason, actual_silent, None,
+                         jump_url=self.message.jump_url if self.message else None)
 
         for item in self.children:
             item.disabled = True
@@ -785,6 +786,7 @@ class AntispamReviewView(utils.RaiView):
                 actual_silent,
                 None,
                 incident_id=self.incident_id,
+                jump_url=self.message.jump_url if self.message else None,
             )
             if modlog_result is None:
                 modlog_warning = "Warning: the ban succeeded, but no modlog configuration was available.\n"

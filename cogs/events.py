@@ -37,6 +37,10 @@ class Events(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # Discord sends an AutoMod alert and its timeout as separate events in either order.
+        # shortcut: an unpaired event stays here until restart; fine at AutoMod volume.
+        self.automod_alert_urls: dict[tuple, str] = {}
+        self.automod_timeout_entries: dict[tuple, dict] = {}
 
     # for debugging infinite loops/crashes etc
     #     @self.bot.event
@@ -1015,6 +1019,17 @@ class Events(commands.Cog):
                 timeout_action = a
                 break
 
+        # link the AutoMod alert message to this execution's timeout modlog entry
+        key = (guild.id, member.id, execution.rule_id, execution.content)
+        if timeout_action and execution.alert_system_message_id:
+            alert_url = (f"https://discord.com/channels/{guild.id}/"
+                         f"{execution.action.channel_id}/{execution.alert_system_message_id}")
+            if entry := self.automod_timeout_entries.pop(key, None):
+                entry['jump_url'] = alert_url
+            else:
+                self.automod_alert_urls[key] = alert_url
+            return
+
         # check if execution action type is Timeout
         if execution.action.type != getattr(timeout_action, 'type', None):
             return
@@ -1054,8 +1069,12 @@ class Events(commands.Cog):
         reason = (f"{rule_description}\n"
                   f">>> {formatted_content}")
 
-        hf.add_to_modlog(None, [member, guild], modlog_type,
-                         reason, silent, execution.action.duration)
+        alert_url = self.automod_alert_urls.pop(key, None)
+        config = hf.add_to_modlog(None, [member, guild], modlog_type,
+                                  reason, silent, execution.action.duration, jump_url=alert_url)
+        has_alert = any(a.type == discord.AutoModRuleActionType.send_alert_message for a in rule.actions)
+        if config and has_alert and not alert_url:
+            self.automod_timeout_entries[key] = config[str(member.id)][-1]
 
 
 async def setup(bot):

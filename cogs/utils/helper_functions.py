@@ -538,7 +538,8 @@ def add_to_modlog(ctx: Optional[commands.Context],
                   reason: str,
                   silent: bool,
                   length: Union[str, timedelta] = None,  # length str is something like "24h", "3d 2h", etc
-                  datetime_in: datetime = None, *, incident_id: str | None = None):
+                  datetime_in: datetime = None, *, incident_id: str | None = None,
+                  jump_url: str | None = None):
     """
     - ctx: a context object, or can be 'None'
     if ctx is None, then user should be a list of [member, guild]
@@ -550,6 +551,7 @@ def add_to_modlog(ctx: Optional[commands.Context],
     - length: for temporary mutes and bans, the length of the mute or ban.
     - date: if specified, will set the date that the modlog entry was created
     - incident_id: links an antispam ban to the timeout from its review
+    - jump_url: message to link from the entry when there is no ctx
     """
     if ctx:
         if ctx.message:
@@ -560,7 +562,6 @@ def add_to_modlog(ctx: Optional[commands.Context],
     else:  # "user" is actually a list of [member, guild] here, forgive me for how shitty that is lol
         guild = user[1]
         user = user[0]
-        jump_url = None  # this would be the case for entries that come from the logger module
         if str(guild.id) in here.bot.db['modlog']:
             config = here.bot.db['modlog'][str(guild.id)]
 

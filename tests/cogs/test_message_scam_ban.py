@@ -112,6 +112,7 @@ async def test_silent_incident_ban_skips_dm_and_records_silent(monkeypatch):
         "Repeated harassment",
         True,
         None,
+        jump_url=prompt_message.jump_url,
     )
     result = prompt_message.edit.await_args.kwargs["content"]
     assert "Notification: Silent (no DM sent)" in result
