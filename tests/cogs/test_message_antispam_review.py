@@ -1111,6 +1111,7 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(
     assert "antispam_incident_id" not in old_entry
     assert new_entry["antispam_incident_id"] == str(source_message.id)
     assert new_entry["antispam_timeout_until"] == current_member.timed_out_until.isoformat()
+    assert new_entry["jump_url"] == prompt_message.jump_url
     target.ban.assert_not_awaited()
     target.kick.assert_not_awaited()
     source_message.delete.assert_awaited_once_with()
@@ -1142,3 +1143,44 @@ async def test_spanish_antispam_core_mutes_and_tags_exact_new_modlog_entry(
     assert view.expected_timeout == current_member.timed_out_until
     claim_key = (guild.id, target.id)
     assert bot.antispam_review_claims[claim_key] is view.claim_token
+
+
+@pytest.mark.asyncio
+async def test_general_antispam_mute_links_modlog_to_mod_channel_notice():
+    source_channel = make_channel(channel_id=222222222222222223)
+    matched_channel = make_channel(channel_id=222222222222222224)
+    mod_channel = make_channel(channel_id=222222222222222225, send=AsyncMock())
+    guild = make_guild(channels=[source_channel, matched_channel, mod_channel])
+    target = make_member(member_id=TARGET_ID, guild=guild,
+                         joined_at=discord.utils.utcnow() - timedelta(days=30))
+    entries = []
+    source_message = make_message(message_id=SOURCE_MESSAGE_ID, content="spam", author=target,
+                                  channel=source_channel, guild=guild, get_ctx=AsyncMock())
+    matched_message = make_message(message_id=SOURCE_MESSAGE_ID + 1, content="spam", author=target,
+                                   channel=matched_channel, guild=guild)
+    rai = guild.me = make_member(member_id=333333333333333333, guild=guild, bot=True)
+    notice = make_message(message_id=777777777777777777, author=rai, channel=mod_channel, guild=guild)
+    mod_channel.send.return_value = notice
+
+    async def mute(*_args, **_kwargs):  # ;mute logs the spam message, which antispam then deletes
+        entries.append({"type": "Mute", "jump_url": source_message.jump_url})
+
+    source_message.ctx = SimpleNamespace(author=target, guild=guild, invoke=AsyncMock(side_effect=mute))
+    bot = make_bot(
+        db={
+            "antispam": {str(guild.id): {"enable": True, "ignored": [], "message_threshold": 2,
+                                         "time_threshold": 10, "action": "mute", "ban_override": 0,
+                                         "exempt_roles": []}},
+            "mod_channel": {str(guild.id): mod_channel.id},
+            "modlog": {str(guild.id): {"channel": None, str(target.id): entries}},
+        },
+        guilds=[guild],
+        channels=[mod_channel],
+        get_command=Mock(return_value=object()),
+        wait_for=AsyncMock(return_value=matched_message),
+    )
+
+    await message_module.Message.antispam_check.__wrapped__(SimpleNamespace(bot=bot), source_message)
+
+    source_message.delete.assert_awaited_once_with()
+    assert entries == [{"type": "Mute", "jump_url": notice.jump_url}]

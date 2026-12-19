@@ -1255,6 +1255,8 @@ async def create_spanish_antispam_review(bot: "Rai",
             )
         view.stop()
         return None
+    # The spam message is deleted next, so link the timeout's modlog entry to its review instead.
+    incident_entry['jump_url'] = view.message.jump_url
     return view
 
 
@@ -2655,10 +2657,15 @@ class Message(commands.Cog):
                     mod_channel = self.bot.get_channel(
                         self.bot.db['mod_channel'][str(msg.ctx.guild.id)])
                     if mod_channel:
-                        await utils.safe_send(mod_channel, msg.author.id,
-                                              embed=utils.red_embed(
-                                                  f"Muted for 1h: {str(msg.author)} for {reason}\n"
-                                                  f"[Jump URL]({msg.jump_url})"))
+                        notice = await utils.safe_send(mod_channel, msg.author.id,
+                                                       embed=utils.red_embed(
+                                                           f"Muted for 1h: {str(msg.author)} for {reason}\n"
+                                                           f"[Jump URL]({msg.jump_url})"))
+                        # The spam message is deleted below, so link the mute's modlog entry to this notice.
+                        user_modlog = self.bot.db['modlog'].get(str(msg.guild.id), {}).get(str(msg.author.id), [])
+                        mute_entry = next((e for e in reversed(user_modlog) if e.get('jump_url') == msg.jump_url), None)
+                        if notice and mute_entry:
+                            mute_entry['jump_url'] = notice.jump_url
 
             # skip if something went wrong
             except (discord.Forbidden, discord.HTTPException):
