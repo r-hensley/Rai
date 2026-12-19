@@ -23,6 +23,8 @@ class HardcoreEvaluation:
     original_text: str
     classifier_input: str
     corpus: str
+    author_id: int = 0
+    channel_id: int = 0
 
 
 class HardcoreAudit:
@@ -65,10 +67,17 @@ class HardcoreAudit:
                     corpus TEXT NOT NULL,
                     detected_language TEXT NOT NULL,
                     original_text TEXT NOT NULL,
-                    classifier_input TEXT NOT NULL
+                    classifier_input TEXT NOT NULL,
+                    author_id INTEGER NOT NULL DEFAULT 0,
+                    channel_id INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS deletions_recorded_at ON deletions(recorded_at);
             """)
+            # Databases created before author/channel were recorded lack these columns.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(deletions)")}
+            for column in ("author_id", "channel_id"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE deletions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
             yield db
 
     def record(
@@ -81,10 +90,14 @@ class HardcoreAudit:
             if deletion is not None:
                 message_id, detected_language = deletion
                 inserted = db.execute("""
-                    INSERT INTO deletions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO deletions (
+                        message_id, recorded_at, version, target, mode, corpus, detected_language,
+                        original_text, classifier_input, author_id, channel_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(message_id) DO NOTHING
                 """, (message_id, now.isoformat(), *dimensions, detected_language,
-                      evaluation.original_text, evaluation.classifier_input))
+                      evaluation.original_text, evaluation.classifier_input,
+                      evaluation.author_id, evaluation.channel_id))
                 if not inserted.rowcount:
                     return
             db.execute("""

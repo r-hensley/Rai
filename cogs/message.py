@@ -1393,6 +1393,8 @@ class Message(commands.Cog):
                                 mode="forced" if forced_hardcore else "personal",
                                 original_text=msg.content,
                                 classifier_input=stripped_msg,
+                                author_id=msg.author.id,
+                                channel_id=msg.channel.id,
                                 corpus=(
                                     getattr(self.bot.langdetect, "rai_corpus_identity", None)
                                     or getattr(self, "hardcore_session_corpus", None)

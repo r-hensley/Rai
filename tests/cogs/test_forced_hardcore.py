@@ -1,3 +1,4 @@
+import sqlite3
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -364,6 +365,8 @@ async def test_spanish_hardcore_audit_through_message_listener(
         assert len(deletions) == 1
         deletion = deletions[0]
         assert deletion["message_id"] == raw.id
+        assert deletion["author_id"] == raw.author.id
+        assert deletion["channel_id"] == raw.channel.id
         assert deletion["detected_language"] == prediction
         assert deletion["original_text"] == content
         assert deletion["classifier_input"] == detector.call_args.args[0]
@@ -374,3 +377,22 @@ async def test_spanish_hardcore_audit_through_message_listener(
         assert audit.path.stat().st_mode & 0o077 == 0
     else:
         assert not deletions
+
+
+def test_audit_adds_author_columns_to_existing_database(tmp_path):
+    path = tmp_path / "private" / "audit.sqlite"
+    path.parent.mkdir(mode=0o700)
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE deletions (
+            message_id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, version TEXT NOT NULL,
+            target TEXT NOT NULL, mode TEXT NOT NULL, corpus TEXT NOT NULL,
+            detected_language TEXT NOT NULL, original_text TEXT NOT NULL, classifier_input TEXT NOT NULL)""")
+        db.execute("INSERT INTO deletions VALUES (1, '2026-12-19T00:00:00+00:00', 'v1.0.0', 'en', "
+                   "'forced', 'c', 'es', 'old', 'old')")
+    path.chmod(0o600)
+    audit = message_module.HardcoreAudit(path)
+    audit.record(message_module.HardcoreEvaluation("forced", "new", "new", "c", author_id=7, channel_id=9),
+                 "en", "deleted", deletion=(2, "es"))
+    rows = {row["message_id"]: row for row in audit.read("deletions")}
+    assert (rows[1]["author_id"], rows[1]["channel_id"]) == (0, 0)
+    assert (rows[2]["author_id"], rows[2]["channel_id"]) == (7, 9)
